@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XField · Manual</title><script src="/panel.js" defer></script></head>
+<body>
+<h1>XField · Manual</h1>
+<p id="connection" role="status">Открываем локальный канал.</p>
+<p id="read-status" role="status"></p>
+<p id="notice" role="status"></p>
+<button id="reconnect" type="button" hidden>Получить новый код</button>
+<main id="private" hidden>
+<p id="budget"></p>
+<h2>Планы этой сессии</h2><ul id="plans"></ul>
+<section id="review" aria-label="Проверка снимка"></section>
+<h2>Разрешённые планы общего журнала</h2><ul id="waiting"></ul>
+<h2>Общие задания</h2><ul id="jobs"></ul>
+<details id="settings"><summary>Лимиты и пауза</summary>
+<p>Суммы в сотых долях валюты. Сохранение новых условий аннулирует прежние планы.</p>
+<div id="fields"></div><button type="button" id="save">Сохранить лимиты</button>
+</details>
+</main>
+</body></html>

@@ -1,0 +1,625 @@
+import json
+import re
+import sqlite3
+import time
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from threading import Condition, RLock
+from uuid import uuid4
+
+from jsonschema import Draft202012Validator
+
+from .adapter import API_REVISION, Request
+from .common import Fault, bounded_json, canonical, digest, ok, segment
+from .files import checked_result, publish_result, read_reference
+from .journal import TERMINAL, WAITING_STATES
+from .policy import money_units
+
+PLAN_TTL = 300
+PLAN_BYTES = 256 * 1024**2
+
+
+def _arguments(**properties):
+    return dict(type="object", properties=properties, required=list(properties), additionalProperties=False)
+
+
+ID = dict(type="string", pattern=r"^[a-f0-9]{32}$", minLength=32, maxLength=32)
+MODEL = dict(type="string", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", maxLength=100)
+MAX_REVIEW_WAIT_MS = 15_000
+TOOLS = {
+    "list_models": ("Просмотреть локальный снимок каталога XField.", _arguments(kind=dict(enum=["image", "video"]))),
+    "describe_model": ("Показать проверенную схему и сведения о тарифе.", _arguments(model_id=MODEL)),
+    "prepare": ("Подготовить одноразовый план без передачи референсов.", _arguments(
+        operation=dict(enum=["image.generate", "image.edit", "video.generate"]), model_id=MODEL,
+        prompt=dict(type="string", minLength=1, maxLength=4000), parameters=dict(type="object", maxProperties=32),
+        references=dict(type="array", maxItems=9, items=dict(type="string", minLength=1, maxLength=512)),
+        ceiling=dict(type="string", maxLength=21), currency=dict(type="string", pattern=r"^[A-Z]{3}$", maxLength=3))),
+    "submit": ("Отправить ранее подтверждённый план не более одного раза.", _arguments(plan_id=ID)),
+    "status": ("Проверить состояние известного задания.", _arguments(job_id=ID)),
+    "list_jobs": ("Локальная очередь. Для плана исходной сессии можно один раз ограниченно ждать ручного решения (wait_ms до 15000). CONFIRMED разрешает явный submit; тайм-аут не разрешает отправку.",
+                  dict(type="object", additionalProperties=False, properties={"plan_id": ID, "wait_ms": {
+                      "type": "integer", "minimum": 0, "maximum": MAX_REVIEW_WAIT_MS}}, dependentRequired={"wait_ms": ["plan_id"]})),
+    "fetch": ("Получить и проверить один результат завершённого задания.", _arguments(job_id=ID)),
+    "cancel": ("Запросить отмену известного задания и затем сверить статус.", _arguments(job_id=ID)),
+}
+VALIDATORS = {name: Draft202012Validator(schema) for name, (_, schema) in TOOLS.items()}
+REJECTED = {400: "CHECK_INPUT", 415: "CHECK_INPUT", 422: "CHECK_INPUT", 401: "CHECK_ACCESS", 403: "CHECK_ACCESS", 402: "CHECK_BALANCE"}
+GUIDANCE = {
+    "UNKNOWN_SUBMISSION": ("XField мог принять запрос; ID не подтверждён.", "Сверьте историю XField вне MCP, не отправляйте снова."),
+    "PLAN_EXPIRED": ("Срок плана истёк; запрос не отправлен.", "Подготовьте и подтвердите новый план."),
+    "POLICY_CHANGED": ("Настройки изменились; запрос не отправлен.", "Подготовьте и подтвердите новый план."),
+    "NOT_SENT": ("Запрос не передан.", "Проверьте подключение и текущие настройки."),
+    "CHECK_INPUT": ("XField отклонил параметры.", "Проверьте схему и подготовьте новый план."),
+    "STATUS_INPUT_REJECTED": ("Отклонён запрос чтения статуса существующего задания.",
+                              "Сверьте request_id и повторите status по тому же job_id после проверки."),
+    "CHECK_ACCESS": ("XField отклонил доступ.", "Проверьте права и доступ к модели."),
+    "CHECK_BALANCE": ("XField отклонил запрос по лимиту средств.", "Проверьте баланс и резервы вне MCP."),
+    "WAIT_TIMEOUT": ("Бюджет текущего цикла опроса исчерпан.", "Продолжите позже по тому же job_id."),
+    "RETRY_LATER": ("Временный сбой чтения.", "Повторите чтение после указанной задержки."),
+    "POLL_TOO_SOON": ("Между запросами статуса нужно не менее двух секунд.", "Повторите статус после указанной задержки."),
+    "POLL_IN_PROGRESS": ("Запрос статуса уже выполняется.", "Повторите status позже по тому же job_id."),
+    "REQUEST_NOT_FOUND": ("Ответ 404 не подтверждает отмену.", "Сверьте существование задания по сохранённому ID."),
+    "CANCEL_DENIED": ("XField отклонил запрос отмены.", "Проверьте причину и сверяйте исход через status, не повторяйте PUT."),
+    "UNEXPECTED_STATUS": ("Ответ XField не подтверждает новый статус.", "Сохраните ID и повторите проверку состояния."),
+    "FAILED": ("XField сообщил об ошибке выполнения.", "Проверьте параметры перед подготовкой нового плана."),
+}
+
+
+@dataclass(frozen=True)
+class Plan:
+    plan_id: str
+    model_id: str
+    operation: str
+    prompt: str
+    parameters: dict
+    references: tuple
+    ceiling: str
+    currency: str
+    expires_at: float
+    snapshot: Request
+    settings: dict
+    amount: str
+    map_hash: str
+    schema_hash: str
+    kind: str
+    op_key: str
+    generation: int
+    policy_revision: int
+    account_slots: int
+    model_slots: int
+    connection_revision: str
+    price: dict
+    request_sha256: str
+    fingerprint: str = ""
+
+    def stamp(self, context, body_hash=None):
+        return digest(canonical([self.plan_id, context, self.model_id, self.operation, self.kind,
+                                 self.snapshot.method, self.snapshot.origin, self.snapshot.path, body_hash or digest(self.snapshot.body),
+                                 self.references, self.parameters, self.settings, self.ceiling, self.currency,
+                                 self.amount, self.expires_at, API_REVISION, self.map_hash, self.schema_hash,
+                                 self.op_key, self.generation, self.policy_revision, self.account_slots, self.model_slots,
+                                 self.connection_revision, self.price]))
+
+
+class Service:
+    def __init__(self, adapter, journal, root, now, profile):
+        self.adapter, self.journal, self.root, self.now = adapter, journal, root, now
+        self.profile = profile
+        self.plans, self.grants = {}, {}
+        self.retired = {}  # Bounded local diagnostics, never a snapshot or a grant.
+        self.lock = RLock()
+        # Only catalog/adapter mutations take this lock. Never wait for it with self.lock held.
+        self.catalog_lock = RLock()
+        self.review_changed = Condition(self.lock)
+        self.review_waiter = False
+        self.closed = False
+        self.session = ExitStack()
+        self.waiting_owner = None
+
+    def stop_review_wait(self):
+        with self.review_changed:
+            self.closed = True
+            self.review_changed.notify_all()
+
+    def close(self):
+        with self.lock:
+            self.stop_review_wait()
+            self.plans.clear()
+            self.grants.clear()
+            self.retired.clear()
+            self.session.close()
+            self.journal.close()
+
+    def review_plans(self):
+        with self.lock:
+            return tuple(plan for plan in self.plans.values()
+                         if self.now() < plan.expires_at and plan.plan_id not in self.grants)
+
+    def owner_decision(self, plan_id, fingerprint, approved):
+        with self.lock:
+            plan = self.plans.get(plan_id)
+            if plan is None and (reason := self._retired_state(plan_id)):
+                raise Fault(reason)
+        if not plan or not (fingerprint == plan.fingerprint == plan.stamp(self.journal.context)):
+            raise Fault("PLAN_CHANGED", "Снимок изменился. Подготовьте новый план.")
+        if approved and self.adapter.connection and self.adapter.connection.check_ready(paid=True)[1] != plan.connection_revision:
+            raise Fault("POLICY_CHANGED", "Подключение изменилось. Подготовьте новый план.")
+        with self.review_changed:
+            if self.closed:
+                raise Fault("SESSION_ENDED")
+            if self.plans.get(plan_id) is not plan:
+                raise Fault(self._retired_state(plan_id) or "ALREADY_DECIDED", "План уже обработан. Проверьте очередь.")
+            if plan_id in self.grants:
+                raise Fault("ALREADY_DECIDED", "Решение уже принято. Для отзыва есть отдельное действие.")
+            if not approved:
+                state, _ = self.journal.review_state(plan_id, plan, False)
+                if state != "CONSENT_REQUIRED":
+                    raise Fault(state)
+                self.plans.pop(plan_id)
+                self.review_changed.notify_all()
+                return
+            if not self._remember_consent(plan):
+                raise Fault("CONSENT_REVOKED", "Согласие недействительно. Подготовьте новый план.")
+
+    def _remember_consent(self, plan):
+        if self.waiting_owner is None:
+            self.waiting_owner = self.session.enter_context(self.journal.attempt_lease())
+        if not self.journal.confirm_waiting(plan, self.waiting_owner):
+            return False
+        self.grants[plan.plan_id] = plan.fingerprint
+        with self.review_changed:
+            self.review_changed.notify_all()
+        return True
+
+    def revoke_waiting(self, plan_id):
+        revoked = self.journal.revoke_waiting(plan_id)
+        with self.review_changed:
+            self.review_changed.notify_all()
+        return revoked
+
+    def queue_snapshot(self):
+        jobs, waiting = self.journal.queue()
+        return jobs, self._waiting(waiting)
+
+    def _waiting(self, rows):
+        return [ok(WAITING_STATES[row["reason"]], mode=self.mode, plan_id=row["plan_id"], model_id=row["model"],
+                   amount=row["amount"], currency=row["currency"], expires_at=row["expires_at"], reason=row["reason"],
+                   next_action="Только явный submit в исходной сессии; согласие можно отозвать в окне владельца.")
+                for row in rows]
+
+    @property
+    def mode(self):
+        return "live" if self.adapter.connection else "simulate"
+
+    def call(self, name, args):
+        return {**self._call(name, args), "mode": self.mode}
+
+    def _call(self, name, args):
+        try:
+            bounded_json(args, chars=20_000)
+            if name not in VALIDATORS or not VALIDATORS[name].is_valid(args):
+                raise Fault("INVALID_INPUT", "Аргументы не соответствуют закрытой схеме инструмента.")
+            if name == "prepare" and not segment(args["model_id"]):
+                raise Fault("INVALID_INPUT")
+            return getattr(self, name)(**args)
+        except Fault as exc:
+            return exc.result(**{key: args[key] for key in ("job_id", "plan_id") if isinstance(args, dict)
+                                and isinstance(args.get(key), str) and re.fullmatch(r"[0-9a-f]{32}", args[key])})
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return Fault("INVALID_INPUT", "Аргументы не прошли проверку.").result()
+        except OSError:
+            return Fault("LOCAL_IO", "Локальная операция не завершилась.").result()
+
+    def list_models(self, kind):
+        with self.catalog_lock:
+            self.adapter.refresh_connection()
+            return ok("CATALOG", **self.adapter.list_models(kind))
+
+    def describe_model(self, model_id):
+        with self.catalog_lock:
+            self.adapter.refresh_connection()
+            return ok("MODEL", **self.adapter.describe(model_id))
+
+    def _compile(self, model_id, operation, prompt, parameters, references, ceiling, currency, *, refresh=False):
+        return self.adapter.prepare(model_id, operation, prompt, parameters, references,
+                                    lambda name: read_reference(self.root / "inputs", name), ceiling, currency, refresh=refresh)
+
+    def _retired_state(self, plan_id):
+        record = self.retired.get(plan_id)
+        return record[0] if record and self.now() < record[1] else None
+
+    def _prune_plans(self):
+        policy, states = self.journal.plan_states(self.plans, self.grants)
+        now = self.now()
+        self.retired = {pid: record for pid, record in self.retired.items() if now < record[1]}
+        for pid, state in states.items():
+            if state != "CONSENT_REQUIRED" and state not in WAITING_STATES.values():
+                self.plans.pop(pid)
+                self.grants.pop(pid, None)
+                self.retired[pid] = state, now + PLAN_TTL
+        while len(self.retired) > 64:
+            self.retired.pop(next(iter(self.retired)))
+        return policy
+
+    def prepare(self, model_id, operation, prompt, parameters, references, ceiling, currency):
+        with self.catalog_lock:
+            with self.lock:
+                if self.closed:
+                    raise Fault("SESSION_ENDED")
+                policy = self._prune_plans()
+                if len(self.plans) >= 16:
+                    raise Fault("TOO_MANY_PLANS", "Слишком много неподтверждённых планов.", "Дождитесь истечения срока части планов.")
+            connection_rev = self.adapter.refresh_connection(paid=True)
+            snap, settings, hashes, amount, map_hash, schema_hash, kind, tariff_expiry = self._compile(
+                model_id, operation, prompt, parameters, references, ceiling, currency)
+            mapping = self.adapter.maps[model_id]
+            slots = self.adapter.account_slots
+            if self.adapter.connection:
+                policy.check(operation, money_units(amount), currency)
+            normalized = {**settings, "seed": settings.get("seed", "auto")}
+            op_key = digest(canonical([self.profile, model_id, operation, prompt, normalized, hashes]))
+            body_hash = digest(snap.body)
+            with self.lock:
+                if self.closed:
+                    raise Fault("SESSION_ENDED")
+                if self._prune_plans().revision != policy.revision:
+                    raise Fault("POLICY_CHANGED", "Настройки изменились. Подготовьте новый план.")
+                if sum(len(item.snapshot.body) for item in self.plans.values()) + len(snap.body) > PLAN_BYTES:
+                    raise Fault("TOO_MANY_PLANS", "Планы занимают весь локальный буфер.")
+                generation = self.journal.generation(op_key)
+                now = self.now()
+                if now >= tariff_expiry:
+                    raise Fault("PRICE_UNAVAILABLE", "Тариф истёк во время подготовки.")
+                plan = Plan(uuid4().hex, model_id, operation, prompt, deepcopy(parameters), tuple(references), ceiling,
+                            currency, min(now + PLAN_TTL, tariff_expiry), snap, settings, amount, map_hash, schema_hash,
+                            kind, op_key, generation, policy.revision, slots, mapping.slots, connection_rev,
+                            self._price_details(mapping, settings), body_hash)
+                plan = replace(plan, fingerprint=plan.stamp(self.journal.context, body_hash))
+                self.plans[plan.plan_id] = plan
+            return ok("PREPARED", plan_id=plan.plan_id, fingerprint=plan.fingerprint, request_sha256=body_hash,
+                      operation_key=op_key, schema_sha256=schema_hash, expires_at=plan.expires_at, amount=amount,
+                      currency=currency, ceiling=ceiling, settings={**deepcopy(settings), "seed": normalized["seed"]},
+                      price=deepcopy(plan.price), model_id=model_id, operation=operation, reference_count=len(references))
+
+    @staticmethod
+    def _price_details(mapping, settings):
+        return dict(type="estimate", source=mapping.tariff_source, expires_at=mapping.tariff_expiry,
+                    unit="second" if mapping.per_second else "request", rounding="ceiling_cent",
+                    quantity=settings["duration"] if mapping.per_second else 1,
+                    rate=dict(mapping.rates)[settings["resolution"] if mapping.per_second else ""])
+
+    def submit(self, plan_id):
+        with ExitStack() as dispatch:
+            with self.catalog_lock:
+                job, plan = self._reserve(plan_id, dispatch)
+            if plan is None:
+                return self._job(job)
+            state, request_id, delay = "UNKNOWN_SUBMISSION", None, 0
+            dispatch_fault = None
+            sent_possible = False
+
+            def before_send():
+                nonlocal dispatch_fault, sent_possible
+                try:
+                    if self.adapter.connection and self.adapter.connection.check_ready(paid=True)[1] != plan.connection_revision:
+                        raise Fault("POLICY_CHANGED")
+                    self.journal.before_post(plan, job["job_id"])
+                except Fault as exc:
+                    dispatch_fault = exc.code if exc.code in ("PLAN_EXPIRED", "POLICY_CHANGED") else "NOT_SENT"
+                    return False
+                sent_possible = True
+                return True
+
+            try:
+                reply = self.adapter.submit(plan.snapshot, job["job_id"], before_send)
+                if reply is None:
+                    state = dispatch_fault or "NOT_SENT"
+                elif reply.status in REJECTED:
+                    state = REJECTED[reply.status]
+                elif reply.status in (200, 202) and isinstance(reply.data, dict) and segment(reply.data.get("request_id")):
+                    if self._matches_model(plan.model_id, reply.data):
+                        state, request_id, delay = "ACCEPTED", reply.data["request_id"], reply.retry_after
+            except (Fault, OSError, ValueError, sqlite3.Error):
+                state = "UNKNOWN_SUBMISSION" if sent_possible else "NOT_SENT"
+            try:
+                return self._job(self.journal.submitted(job["job_id"], state, request_id, delay))
+            except (Fault, sqlite3.Error, OSError):
+                return self._job(job, "UNKNOWN_SUBMISSION")
+
+    def _reserve(self, plan_id, dispatch):
+        with self.lock:
+            if self.closed:
+                raise Fault("SESSION_ENDED")
+            plan = self.plans.get(plan_id)
+            grant = self.grants.get(plan_id)
+            state, prior = self.journal.review_state(plan_id, plan, bool(grant))
+            if prior is not None:
+                return prior, None
+            if state not in WAITING_STATES.values():
+                if state == "NOT_PENDING":
+                    state = self._retired_state(plan_id) or "UNKNOWN_PLAN"
+                raise Fault(state)
+        try:
+            connection_rev = self.adapter.refresh_connection(paid=True)
+            snap, settings, _, amount, map_hash, schema_hash, kind, _ = self._compile(
+                plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, plan.ceiling, plan.currency,
+                refresh=True)
+            mapping = self.adapter.maps[plan.model_id]
+            actual = replace(plan, snapshot=snap, settings=settings, amount=amount, map_hash=map_hash,
+                             schema_hash=schema_hash, kind=kind, account_slots=self.adapter.account_slots,
+                             model_slots=mapping.slots, connection_revision=connection_rev,
+                             price=self._price_details(mapping, settings)).stamp(self.journal.context)
+        except Fault:
+            actual = None
+        body_hash = digest(plan.snapshot.body)
+        unchanged = (body_hash == plan.request_sha256
+                     and grant == actual == plan.stamp(self.journal.context, body_hash) == plan.fingerprint)
+        with self.review_changed:
+            if self.closed:
+                raise Fault("SESSION_ENDED")
+            if self.plans.get(plan_id) is not plan or self.grants.get(plan_id) != grant:
+                raise Fault("PLAN_CHANGED", "Снимок или согласие изменились. Подготовьте новый план.")
+            if not unchanged:
+                state, prior = self.journal.review_state(plan_id, plan, True)
+                if prior is not None:
+                    return prior, None
+                if state not in WAITING_STATES.values():
+                    raise Fault(state)
+                self.journal.revoke_waiting(plan_id)
+                self.grants.pop(plan_id, None)
+                self.plans.pop(plan_id, None)
+                raise Fault("PLAN_CHANGED", "Подтверждение не соответствует текущему снимку.", "Подготовьте и подтвердите новый план.")
+            attempt = dispatch.enter_context(self.journal.attempt_lease())
+            job, proceed = self.journal.reserve(plan, attempt)
+            if isinstance(job, Fault):
+                raise job  # The shared waiting reason has already committed.
+            self.grants.pop(plan_id, None)
+            self.plans.pop(plan_id, None)
+            return job, plan if proceed else None
+
+    def _job(self, job, error=None, *, fetching=False, cancelling=False):
+        fields = {k: job[k] for k in ("job_id", "plan_id", "request_id") if job[k] is not None}
+        fields.update(model_id=job["model"], amount=job["amount"], currency=job["currency"], updated_at=job["updated"], mode=self.mode)
+        if job["cancel_disposition"] is not None:
+            fields["cancel_disposition"] = job["cancel_disposition"]
+            if job["cancel_http"] is not None:
+                fields["cancel_http_status"] = job["cancel_http"]
+            if cancelling and job["state"] not in TERMINAL:
+                if job["cancel_disposition"] == "denied":
+                    error = "CANCEL_DENIED"
+                else:
+                    return ok("CANCEL_REQUESTED", next_action="Сверьте исход через status.", **fields)
+        error = error or job["state"]
+        if error in GUIDANCE:
+            if fetching and error in ("CHECK_INPUT", "REQUEST_NOT_FOUND"):
+                message = ("XField не нашёл результат по сохранённому ID." if error == "REQUEST_NOT_FOUND"
+                           else "XField отклонил запрос чтения результата.")
+                return Fault(error, message, "Сверьте задание через status по тому же job_id.").result(**fields)
+            if error in ("POLL_TOO_SOON", "RETRY_LATER", "WAIT_TIMEOUT"):
+                fields["retry_at"] = job["fetch_after" if fetching else "next_poll"]
+                if fetching:
+                    return Fault(error, "Чтение результата временно недоступно.",
+                                 "После указанного времени повторите fetch по тому же job_id.").result(**fields)
+            return Fault(error, *GUIDANCE[error]).result(**fields)
+        return ok(job["state"], **fields)
+
+    def status(self, job_id):
+        with self.journal.attempt_lease() as attempt:
+            job, code, new_cycle = self.journal.reserve_poll(job_id, attempt)
+            if job["poll_owner"] != attempt:
+                return self._job(job, code)
+            started = None
+            blocked = "WAIT_TIMEOUT"
+
+            def before_send():
+                nonlocal started, blocked
+                wait = self.journal.policy().wait
+                current = self.journal.get(job_id)
+                stamp = self.now()  # Sample after releasing SQLite, immediately before transport dispatch.
+                if (current["poll_owner"] != attempt or current["cycle"] != job["cycle"]
+                        or stamp - job["cycle"] >= wait):
+                    return False
+                if stamp < current["next_poll"]:
+                    blocked = "POLL_TOO_SOON"
+                    return False
+                started = stamp
+                return True
+
+            remote = None
+            delays = [0]
+            try:
+                reply = self.adapter.job(job["model"], job["request_id"], "status", before_send=before_send,
+                                         on_retry_after=delays.append)
+                if reply is None:
+                    code = blocked
+                elif reply.status in REJECTED:
+                    code = REJECTED[reply.status]
+                    if code == "CHECK_INPUT":
+                        code = "STATUS_INPUT_REJECTED"
+                elif reply.status == 404:
+                    code = "REQUEST_NOT_FOUND"
+                elif reply.status == 429 or 500 <= reply.status <= 599:
+                    code = "RETRY_LATER"
+                elif isinstance(reply.data, dict) and self._matches(job, reply.data):
+                    candidate = reply.data.get("status")
+                    if ((reply.status == 202 and candidate in ("IN_QUEUE", "IN_PROGRESS"))
+                            or (reply.status == 200 and candidate in ("COMPLETED", "CANCELLED", "FAILED"))):
+                        remote = candidate
+                    else:
+                        code = "UNEXPECTED_STATUS"
+                else:
+                    code = "UNEXPECTED_STATUS"
+            except (OSError, sqlite3.Error):
+                code = "RETRY_LATER"
+            except Fault as exc:
+                self.journal.polled(job, started, retry_after=delays[-1])
+                return exc.result(job_id=job_id, request_id=job["request_id"])
+            except ValueError:
+                code = "UNEXPECTED_STATUS"
+            job, code = self.journal.polled(job, started, remote=remote, code=code,
+                                           retry_after=delays[-1], new_cycle=new_cycle)
+        return self._job(job, code)
+
+    @staticmethod
+    def _matches_model(model, response):
+        return all(response.get(key, model) == model for key in ("model", "model_id"))
+
+    def _matches(self, job, response):
+        return response.get("request_id", job["request_id"]) == job["request_id"] and self._matches_model(job["model"], response)
+
+    def list_jobs(self, plan_id=None, wait_ms=0):
+        deadline = time.monotonic() + wait_ms / 1000
+        with self.review_changed:
+            if plan_id is not None and wait_ms and not self.review_waiter:
+                self.review_waiter = True
+                try:
+                    while not self.closed:
+                        plan = self.plans.get(plan_id)
+                        state, _ = self.journal.review_state(plan_id, plan, plan_id in self.grants)
+                        if state != "CONSENT_REQUIRED" or (remaining := deadline - time.monotonic()) <= 0:
+                            break
+                        self.review_changed.wait(min(remaining, plan.expires_at - self.now(), 0.5))
+                finally:
+                    self.review_waiter = False
+            if self.closed:
+                raise Fault("SESSION_ENDED")
+            jobs, waiting, budget, review = self.journal.jobs_snapshot(
+                plan_id, self.plans.get(plan_id), plan_id in self.grants)
+            retired = self._retired_state(plan_id)
+        account_slots = self.adapter.connection.contract().slots if self.adapter.connection else self.adapter.account_slots
+        result = ok("JOBS", jobs=[self._job(job) for job in jobs], waiting=self._waiting(waiting), budget=budget,
+                    effective_slots=min(budget["slots"], account_slots))
+        if review is not None:
+            state, job = review
+            if state == "NOT_PENDING" and retired:
+                state = retired
+            result["review"] = self._job(job) if job is not None else dict(plan_id=plan_id, state=state)
+        return result
+
+    def recover_observation(self, job_id, request_id):
+        # The local owner must establish the link out of band. A status alone does not prove
+        # that this was the lost attempt; check the submitted model and ID when returned.
+        if not self.adapter.connection or not segment(request_id):
+            raise Fault("RECOVERY_UNVERIFIED", "Нет подтверждённой связи ID с этой попыткой.")
+
+        def verify(job, rid, before_send):
+            delays = [0]
+            try:
+                response = self.adapter.job(job["model"], rid, "status", before_send=before_send,
+                                            on_retry_after=delays.append)
+            except (OSError, ValueError):
+                return None, delays[-1]
+            if (isinstance(response.data, dict) and self._matches_model(job["model"], response.data)
+                    and response.data.get("request_id", rid) == rid):
+                candidate = response.data.get("status")
+                if ((response.status == 202 and candidate in ("IN_QUEUE", "IN_PROGRESS"))
+                        or (response.status == 200 and candidate in ("COMPLETED", "CANCELLED", "FAILED"))):
+                    return candidate, delays[-1]
+            return None, delays[-1]
+
+        if not self.journal.recover(job_id, request_id, verify):
+            raise Fault("RECOVERY_UNVERIFIED", "Сверка не подтвердила ID. Бронь сохранена.")
+
+    def cancel(self, job_id):
+        job, proceed = self.journal.request_cancel(job_id)
+        if proceed:
+            disposition, status, delay = "unknown", None, 0
+
+            def on_retry_after(value):
+                nonlocal delay
+                delay = value
+                self.journal.defer_poll(job_id, value)
+
+            try:
+                reply = self.adapter.job(job["model"], job["request_id"], "cancel",
+                                         on_retry_after=on_retry_after)
+                status = reply.status
+                if status in (200, 202, 204) and (reply.data is None or isinstance(reply.data, dict) and self._matches(job, reply.data)):
+                    disposition = "accepted"
+                elif 400 <= status <= 499 and status not in (408, 429):
+                    disposition = "denied"
+            except (OSError, sqlite3.Error, Fault, ValueError):
+                pass  # Only status establishes whether the job was cancelled.
+            job = self.journal.record_cancel(job_id, disposition, status, delay)
+        return self._job(job, cancelling=True)
+
+    def fetch(self, job_id):
+        job = self.journal.get(job_id)
+        if job["state"] != "COMPLETED":
+            if job["state"] in GUIDANCE:
+                return self._job(job)
+            raise Fault("NOT_COMPLETED", "Результат ещё не подтверждён.", "Вызовите status для проверки состояния.")
+        with self.journal.attempt_lease() as attempt:
+            job, code = self.journal.reserve_fetch(job_id, attempt)
+            if code:
+                return self._job(job, code, fetching=True)
+            result = None
+            retry_after = None
+            try:
+                result, retry_after = self._fetch_result(job)
+            except (OSError, sqlite3.Error):
+                retry_after = 0
+            except Fault as exc:
+                if exc.code in GUIDANCE:
+                    return self._job(job, exc.code, fetching=True)
+                return exc.result(job_id=job_id, request_id=job["request_id"])
+            finally:
+                job, code = self.journal.finish_fetch(job_id, attempt, result, retry_after)
+        if code:
+            return self._job(job, code, fetching=True)
+        return ok("FETCHED", job_id=job_id, request_id=job["request_id"], result=result)
+
+    def _fetch_result(self, job):
+        prior = json.loads(job["result"]) if job["result"] else None
+        if checked_result(self.root / "outputs", prior):
+            return prior, None
+
+        def within_cycle():
+            wait = self.journal.policy().wait
+            return self.now() - job["fetch_cycle"] < wait
+
+        for attempt in range(2):
+            try:
+                reply = self.adapter.job(job["model"], job["request_id"], "fetch", before_send=within_cycle)
+            except ValueError:
+                raise Fault("INVALID_RESULT", "XField вернул некорректный JSON результата.",
+                            "Сверьте сохранённые ID и повторите fetch по тому же job_id.") from None
+            if reply is None:
+                raise Fault("WAIT_TIMEOUT")
+            data = reply.data
+            if reply.status == 429 or 500 <= reply.status <= 599:
+                return None, reply.retry_after or 0
+            if reply.status != 200:
+                raise Fault(REJECTED.get(reply.status, "REQUEST_NOT_FOUND" if reply.status == 404 else "RESULT_UNAVAILABLE"))
+            if (not isinstance(data, dict) or not self._matches(job, data)
+                    or data.get("request_id") != job["request_id"] or data.get("model") != job["model"]
+                    or data.get("status", "COMPLETED") != "COMPLETED"):
+                raise Fault("INVALID_RESULT", "Результат не связан с текущим заданием.")
+            if job["kind"] == "image":
+                items = data.get("images")
+                item = items[0] if isinstance(items, list) and len(items) == 1 and "video" not in data else None
+            else:
+                item = data.get("video") if "images" not in data else None
+            if not isinstance(item, dict):
+                raise Fault("INVALID_RESULT", "Ответ должен содержать ровно один результат нужного вида.")
+            if not within_cycle():
+                raise Fault("WAIT_TIMEOUT")
+            deadline = time.monotonic() + 120
+            download = self.adapter.download(item.get("url"), timeout=120, before_send=within_cycle)
+            if download is None:
+                raise Fault("WAIT_TIMEOUT")
+            try:
+                if download.status in (401, 403, 410) and attempt == 0:
+                    continue
+                if download.status == 429 or 500 <= download.status <= 599:
+                    return None, download.retry_after or 0
+                if download.status != 200:
+                    raise Fault("RESULT_UNAVAILABLE", "Не удалось получить файл без перенаправления.")
+                result = publish_result(self.root / "outputs", download, job["kind"], job["job_id"], deadline)
+            finally:
+                download.close()
+            seed = data.get("seed")
+            if type(seed) is int and 0 <= seed < 2**64:
+                result["seed"] = seed
+            return result, None

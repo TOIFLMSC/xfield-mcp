@@ -1,0 +1,40 @@
+# Local runtimes and build outputs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage*
+# Client settings, credentials and local state
+.amp/
+.codex/
+.vscode/
+.idea/
+.env
+.env.*
+inputs/
+outputs/
+state/
+*.sqlite*
+*.db*
+*.dpapi
+*.log
+*.key
+*.pem
+*.initialized
+contract.json
+binding.json
+profile*.json
+mcp.json
+# Never add user media or screenshots
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.gif
+*.zip
+Thumbs.db
