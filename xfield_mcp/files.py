@@ -163,6 +163,25 @@ def checked_result(root, meta):
         return False
 
 
+@contextmanager
+def open_job_result(root, job_id, kind, meta):
+    """Hash and consume the fetched file through the same read-only pin."""
+    name, size, mime, checksum = (meta[key] for key in ("name", "size", "mime", "sha256"))
+    formats = dict(IMAGE_FORMATS.values()) if kind == "image" else {"video/mp4": ".mp4"} if kind == "video" else {}
+    suffix = formats.get(mime)
+    limit = IMAGE_LIMIT if kind == "image" else VIDEO_LIMIT
+    if (not suffix or not re.fullmatch(r"[a-f0-9]{32}", job_id)
+            or not re.fullmatch(job_id + r"-[a-f0-9]{32}" + re.escape(suffix), name)
+            or type(size) is not int or not 0 < size <= limit
+            or not re.fullmatch(r"[a-f0-9]{64}", checksum)):
+        raise ValueError
+    with pinned_directory(root), pinned(root / name) as (handle, info), _stream(handle, "rb") as stream:
+        if (info[5] << 32 | info[6]) != size or hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+            raise ValueError
+        stream.seek(0)
+        yield stream
+
+
 class _Rename(ctypes.Structure):
     _fields_ = [("replace", wintypes.BOOL), ("root_directory", wintypes.HANDLE),
                 ("length", wintypes.DWORD), ("name", wintypes.WCHAR * 1)]

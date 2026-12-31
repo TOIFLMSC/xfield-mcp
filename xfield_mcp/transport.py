@@ -128,6 +128,22 @@ class StrictResponse(http.client.HTTPResponse):
         raise http.client.IncompleteRead(b"")
 
 
+class _DispatchTimeout(TimeoutError):
+    """Transport deadline expired before the first socket write."""
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    def __init__(self, host, before_first_write):
+        super().__init__(host, 443)
+        self.before_first_write = before_first_write
+
+    def send(self, data):
+        if self.before_first_write is not None:
+            self.before_first_write()
+            self.before_first_write = None
+        return super().send(data)
+
+
 class HTTPTransport:
     def __init__(self, credential, *, loopback_port=None):
         self.credential = credential
@@ -136,22 +152,39 @@ class HTTPTransport:
 
     @contextmanager
     def _exchange(self, host, method, target, *, headers, body=None, timeout, before_send=None, check_peer=None,
-                  on_retry_after=None):
+                  on_retry_after=None, prepare_send=None):
         deadline = time.monotonic() + timeout
         endpoint = (socket.AF_INET, ("127.0.0.1", self.loopback_port)) if self.loopback_port else _resolve(host, deadline)
         family, address = endpoint
         raw = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         current = raw
+        timeout_gate = threading.Lock()
+        expired, interruptible = False, False
 
         def expire():
-            try:
-                current.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            nonlocal expired
+            with timeout_gate:
+                expired = True
+                if interruptible:
+                    try:
+                        current.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        def before_first_write():
+            nonlocal interruptible
+            # A successful PUT hook has irreversibly claimed cancellation. Its first
+            # write keeps the socket timeout but cannot be suppressed by this watchdog.
+            if method == "PUT" and before_send is not None:
+                return
+            with timeout_gate:
+                if expired or time.monotonic() >= deadline:
+                    raise _DispatchTimeout
+                interruptible = True
 
         timer = threading.Timer(timeout, expire)
         timer.daemon = True
-        connection = http.client.HTTPConnection(host, 443)
+        connection = _DeadlineConnection(host, before_first_write)
         connection.auto_open = 0
         connection.response_class = StrictResponse
         try:
@@ -172,13 +205,26 @@ class HTTPTransport:
                 if current.getpeername() != peer:
                     raise Fault("UNSAFE_ROUTE")
             connection.sock = current
+            if prepare_send is not None:
+                prepare_send()
+            current.settimeout(_remaining(deadline))
+            timer.interval = _remaining(deadline)
+            timer.start()
             if before_send is not None and not before_send():
                 yield None
                 return
-            timer.interval = _remaining(deadline)
-            timer.start()
-            current.settimeout(_remaining(deadline))
-            connection.request(method, target, body=body, headers=headers)
+            try:
+                connection.request(method, target, body=body, headers=headers)
+            except _DispatchTimeout:
+                if method != "POST":
+                    raise
+                # None means no write was attempted, even if the service hook approved it.
+                yield None
+                return
+            with timeout_gate:
+                if expired:
+                    raise TimeoutError
+                interruptible = True
             response = connection.getresponse()
             with response:
                 # Publish the delay before any body I/O, even if the exchange later fails.
@@ -210,12 +256,12 @@ class HTTPTransport:
             if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key):
                 raise Fault("KEY_REQUIRED", "Нет выделенного ключа XField.")
             headers["Authorization"] = "Bearer " + key
-            return before_send is None or before_send()
 
         if method == "POST":
             headers["Content-Type"] = "application/json"
         with self._exchange(API.hostname, method, API.path + path, headers=headers, body=request.body or None,
-                            timeout=timeout, before_send=authorize, on_retry_after=on_retry_after) as response:
+                            timeout=timeout, prepare_send=authorize, before_send=before_send,
+                            on_retry_after=on_retry_after) as response:
             if response is None:
                 return None
             after = _retry_after(response.getheader("Retry-After"))
@@ -233,11 +279,12 @@ class HTTPTransport:
                 raise ValueError("invalid XField response") from None
             return Reply(response.status, data, after)
 
-    def download(self, url, *, check_peer, timeout, before_send=None):
+    def download(self, url, *, check_peer, timeout, before_send=None, on_retry_after=None):
         target = urlsplit(url)
         path = target.path + ("?" + target.query if target.query else "")
         manager = self._exchange(target.hostname, "GET", path, headers={"Connection": "close", "Accept-Encoding": "identity"},
-                                 timeout=timeout, before_send=before_send, check_peer=check_peer)
+                                 timeout=timeout, before_send=before_send, check_peer=check_peer,
+                                 on_retry_after=on_retry_after)
         response = manager.__enter__()
         try:
             if response is None:

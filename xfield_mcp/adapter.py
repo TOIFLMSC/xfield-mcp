@@ -260,7 +260,7 @@ class Adapter:
         return self._request(method, f"/queue/{model}/requests/{request_id}{suffix}", before_send=before_send,
                              on_retry_after=on_retry_after)
 
-    def download(self, url, timeout, *, before_send=None):
+    def download(self, url, timeout, *, before_send=None, on_retry_after=None):
         hosts = self.connection.contract().hosts if self.connection else self.delivery_hosts
         try:
             if not isinstance(url, str) or len(url) > 4096 or not re.fullmatch(r"[!-~]+", url) or "\\" in url:
@@ -287,4 +287,5 @@ class Adapter:
 
         # The transport must validate the actual connected peer before sending a request.
         # Downloads have an independent transport method: no authentication or redirects.
-        return self.transport.download(url, check_peer=allow_peer, timeout=timeout, before_send=before_send)
+        return self.transport.download(url, check_peer=allow_peer, timeout=timeout, before_send=before_send,
+                                       on_retry_after=on_retry_after)

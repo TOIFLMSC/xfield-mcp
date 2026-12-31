@@ -2,6 +2,7 @@
 import base64
 import json
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from tests.test_live import MODEL as LIVE_MODEL, contract
-from xfield_mcp import live, simulation
+from xfield_mcp import live, simulation, transport
 from xfield_mcp.adapter import ORIGIN, Adapter, Reply, Request
 from xfield_mcp.common import Fault, canonical
 from xfield_mcp.policy import Policy
@@ -50,6 +51,7 @@ class LocalTransport(unittest.TestCase):
         self.invalid_json = None
         self.wire = {}
         self.delays = {}
+        self.delivery_denied = False
         self.remote = remote
         tester = self
 
@@ -86,7 +88,7 @@ class LocalTransport(unittest.TestCase):
                     payload = b"{" if self.path == tester.invalid_json else json.dumps(data).encode()
                     status, mime = reply.status, "application/json"
                 else:
-                    if self.headers.get("Authorization") or self.headers.get("Cookie"):
+                    if tester.delivery_denied or self.headers.get("Authorization") or self.headers.get("Cookie"):
                         self.send_error(403)
                         return
                     mime, payload = simulation._media(urlsplit(self.path).path.split("/")[1])
@@ -231,6 +233,299 @@ class LocalTransport(unittest.TestCase):
         self.assertEqual(result["state"], "FETCHED", result)
         self.assertEqual((self.root / "outputs" / result["result"]["name"]).read_bytes(), png)
         self.assertEqual(self.remote.count("POST"), 1)
+
+    def test_cancel_missing_key_then_two_sessions_race_at_put(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "cancel after access recovery")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        jid = self.call("submit", plan_id=plan["plan_id"])["job_id"]
+        with patch.object(self.transport, "credential", return_value=None):
+            missing = self.call("cancel", job_id=jid)
+        puts = lambda: sum(method == "PUT" for method, *_ in self.calls)
+        self.assertEqual((missing["ok"], missing["state"], puts()), (False, "KEY_REQUIRED", 0))
+        self.assertIsNone(self.app.journal.get(jid)["cancel_disposition"])
+
+        second, _, _ = simulation.open_session(self.root, now=lambda: self.now)
+        self.addCleanup(second.close)
+        second.adapter = self.app.adapter
+        self.remote.timeout_after_cancel = True
+        barrier = threading.Barrier(2, timeout=5)
+        original = self.transport.credential
+
+        def credential():
+            barrier.wait()
+            return original()
+
+        results = []
+        with patch.object(self.transport, "credential", side_effect=credential):
+            callers = [threading.Thread(target=lambda app=app: results.append(app.call("cancel", {"job_id": jid})))
+                       for app in (self.app, second)]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join(8)
+                self.assertFalse(caller.is_alive())
+        self.assertEqual([result["state"] for result in results], ["CANCEL_REQUESTED"] * 2, results)
+        self.assertEqual(puts(), 1)
+        second.close()
+        restarted, _, _ = simulation.open_session(self.root, now=lambda: self.now)
+        self.addCleanup(restarted.close)
+        restarted.adapter = self.app.adapter
+        self.assertEqual(restarted.call("cancel", {"job_id": jid})["cancel_disposition"], "unknown")
+        self.assertEqual(restarted.call("status", {"job_id": jid})["state"], "CANCELLED")
+        self.assertEqual(puts(), 1)
+
+    def test_completed_before_cancel_claim_never_sends_put(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "completed before cancellation claim")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        jid, rid = job["job_id"], job["request_id"]
+        other, remote, _ = simulation.open_session(self.root, now=lambda: self.now)
+        self.addCleanup(other.close)
+        remote.replies["GET", f"/requests/{rid}/status"] = Reply(200, {"status": "COMPLETED"})
+        original = self.transport.credential
+
+        def credential():
+            self.assertEqual(other.call("status", {"job_id": jid})["state"], "COMPLETED")
+            return original()
+
+        with patch.object(self.transport, "credential", side_effect=credential):
+            result = self.call("cancel", job_id=jid)
+        self.assertEqual(result["state"], "COMPLETED")
+        self.assertNotIn("cancel_disposition", result)
+        self.assertEqual(self.remote.count("PUT"), 0)
+
+    def test_cancel_preparation_timeout_does_not_consume_put(self):
+        plan = self.prepare("krea2-gonzalomo-v4-snapshot", "deadline before PUT")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        jid = self.call("submit", plan_id=plan["plan_id"])["job_id"]
+        expired = False
+        remaining = transport._remaining
+
+        def credential():
+            nonlocal expired
+            expired = True
+            return KEY
+
+        def deadline_check(deadline):
+            if expired:
+                raise TimeoutError
+            return remaining(deadline)
+
+        with patch.object(self.transport, "credential", side_effect=credential), \
+                patch.object(transport, "_remaining", side_effect=deadline_check):
+            first = self.call("cancel", job_id=jid)
+        self.assertEqual(self.remote.count("PUT"), 0)
+        self.assertEqual(first["state"], "NOT_SENT")
+        second, _, _ = simulation.open_session(self.root, now=lambda: self.now)
+        self.addCleanup(second.close)
+        second.adapter = self.app.adapter
+        self.assertEqual(second.call("cancel", {"job_id": jid})["state"], "CANCEL_REQUESTED")
+        self.assertEqual(self.call("cancel", job_id=jid)["state"], "CANCEL_REQUESTED")
+        self.assertEqual(self.remote.count("PUT"), 1)
+
+    def test_post_deadline_in_before_send_is_not_dispatched(self):
+        plan = self.prepare("krea2-gonzalomo-v4-snapshot", "expired paid dispatch")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        before_post = self.app.journal.before_post
+        original_timer = threading.Timer
+        armed = []
+
+        def timer(*args):
+            instance = original_timer(*args)
+            armed.append(instance)
+            return instance
+
+        def expire_during_check(*args):
+            before_post(*args)
+            armed[-1].function()
+
+        with (patch.object(transport.threading, "Timer", side_effect=timer),
+              patch.object(self.app.journal, "before_post", side_effect=expire_during_check)):
+            stopped = self.call("submit", plan_id=plan["plan_id"])
+        self.assertEqual(stopped["state"], "NOT_SENT")
+        self.assertEqual(self.call("submit", plan_id=plan["plan_id"])["state"], "NOT_SENT")
+        self.assertEqual(self.remote.count("POST"), 0)
+        budget = self.app.journal.budget()
+        self.assertEqual((budget["active"], budget["reserved"], budget["uncertain"]), (0, 0, 0))
+
+        # A read is not privileged either, even if the hook itself approved it.
+        start = len(self.calls)
+        def expired_read():
+            armed[-1].function()
+            return True
+
+        with patch.object(transport.threading, "Timer", side_effect=timer), self.assertRaises(OSError):
+            self.transport.request(Request("GET", ORIGIN, "/models?kind=image"), timeout=15, before_send=expired_read)
+        self.assertEqual(self.calls[start:], [])
+
+    def test_cancel_timer_firing_in_claim_does_not_close_socket_before_put(self):
+        plan = self.prepare("krea2-gonzalomo-v4-snapshot", "timer during cancel claim")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        jid = self.call("submit", plan_id=plan["plan_id"])["job_id"]
+        armed, delivered = [], threading.Event()
+        self.remote.timeout_after_cancel = True
+        original_timer = threading.Timer
+        request_cancel = self.app.journal.request_cancel
+        provider_request = self.remote.request
+
+        def timer(*args):
+            instance = original_timer(*args)
+            armed.append(instance)
+            return instance
+
+        def claim(job_id, *, claim):
+            result = request_cancel(job_id, claim=claim)
+            if claim:
+                self.assertTrue(result[1])
+                self.assertTrue(armed[-1].is_alive())
+                armed[-1].function()  # Fire after SQLite commits, while still inside before_send.
+            return result
+
+        def provider(request, **kwargs):
+            try:
+                return provider_request(request, **kwargs)
+            finally:
+                if request.method == "PUT":
+                    delivered.set()
+
+        with (patch.object(transport.threading, "Timer", side_effect=timer),
+              patch.object(self.app.journal, "request_cancel", side_effect=claim),
+              patch.object(self.remote, "request", side_effect=provider)):
+            first = self.call("cancel", job_id=jid)
+            self.assertTrue(delivered.wait(3), "Timer prevented the claimed PUT from reaching loopback")
+        self.assertEqual((first["state"], first["cancel_disposition"]), ("CANCEL_REQUESTED", "unknown"))
+        self.assertEqual(self.call("cancel", job_id=jid)["cancel_disposition"], "unknown")
+        self.assertEqual(self.remote.count("PUT"), 1)
+        self.assertEqual(self.call("status", job_id=jid)["state"], "CANCELLED")
+
+    def test_metadata_retry_after_defers_refresh_after_cdn_denial(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "expired delivery URL with metadata cooldown")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        jid, rid = job["job_id"], job["request_id"]
+        for state in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
+            self.now += 2
+            self.assertEqual(self.call("status", job_id=jid)["state"], state)
+        metadata = f"/api/v1/queue/{model}/requests/{rid}"
+        delivery = f"/image/{rid}?ticket=synthetic"
+        deadline = self.now + 90
+        self.delays["GET", metadata] = 90
+        self.delivery_denied = True
+        self.calls.clear()
+        first = self.call("fetch", job_id=jid)
+        self.assertEqual([call[1] for call in self.calls], [metadata, delivery])
+        self.assertEqual((first["state"], first["retry_at"]), ("RETRY_LATER", deadline))
+        child = """
+from tests import offline_acceptance
+import json, sys
+from pathlib import Path
+from xfield_mcp import simulation
+with_session, _, _ = simulation.open_session(Path(sys.argv[1]), now=lambda: float(sys.argv[2]))
+try:
+    reply = with_session.call('fetch', {'job_id': sys.argv[3]})
+    print(json.dumps([reply['state'], reply.get('retry_at')]))
+finally:
+    with_session.close()
+"""
+        result = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", "-c", child,
+                                 str(self.root), str(deadline - 1), jid], cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["RETRY_LATER", deadline])
+        self.now = deadline
+        self.delivery_denied = False
+        self.delays.clear()
+        self.assertEqual(self.call("fetch", job_id=jid)["state"], "FETCHED")
+        self.assertEqual([call[1] for call in self.calls], [metadata, delivery, metadata, delivery])
+
+    def test_successful_fetch_keeps_cooldown_after_local_file_is_removed(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "successful fetch has provider cooldown")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        jid, rid = job["job_id"], job["request_id"]
+        for state in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
+            self.now += 2
+            self.assertEqual(self.call("status", job_id=jid)["state"], state)
+        path = f"/api/v1/queue/{model}/requests/{rid}"
+        self.delays["GET", path] = 90
+        deadline = self.now + 90
+        fetched = self.call("fetch", job_id=jid)
+        self.assertEqual(fetched["state"], "FETCHED")
+        child = """
+import json, sys
+from pathlib import Path
+from tests.http_acceptance import KEY, loopback_only
+from xfield_mcp import simulation
+from xfield_mcp.transport import HTTPTransport
+sys.addaudithook(loopback_only)
+root, stamp, jid, port = sys.argv[1:]
+app, _, _ = simulation.open_session(Path(root), now=lambda: float(stamp))
+app.adapter.transport = HTTPTransport(lambda: KEY, loopback_port=int(port))
+try:
+    local = app.call('fetch', {'job_id': jid})
+    assert local['state'] == 'FETCHED', local
+    (Path(root) / 'outputs' / local['result']['name']).unlink()
+    early = app.call('fetch', {'job_id': jid})
+    print(json.dumps([early['state'], early.get('retry_at')]))
+finally:
+    app.close()
+"""
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", child,
+                                 str(self.root), str(self.now + 4), jid, str(self.transport.loopback_port)],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["RETRY_LATER", deadline])
+        self.assertEqual(sum(call[1] == path for call in self.calls), 1)
+        self.now = deadline
+        self.delays.clear()
+        self.assertEqual(self.call("fetch", job_id=jid)["state"], "FETCHED")
+        self.assertEqual(sum(call[1] == path for call in self.calls), 2)
+
+    def test_fetch_retry_after_survives_truncated_response_and_restart(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "provider cooldown on truncated body")
+        self.consent.review(plan["plan_id"], lambda _: True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        jid, rid = job["job_id"], job["request_id"]
+        for state in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
+            self.now += 2
+            self.assertEqual(self.call("status", job_id=jid)["state"], state)
+        path = f"/api/v1/queue/{model}/requests/{rid}"
+        self.truncate = path
+        self.delays["GET", path] = 90
+        deadline = self.now + 90
+        response = self.call("fetch", job_id=jid)
+        self.assertEqual((response["state"], response["retry_at"]), ("RETRY_LATER", deadline))
+        self.now += 4
+        child = """
+from tests import offline_acceptance
+import json, sys
+from pathlib import Path
+from xfield_mcp import simulation
+root, stamp, jid = sys.argv[1:]
+app, _, _ = simulation.open_session(Path(root), now=lambda: float(stamp))
+try:
+    reply = app.call('fetch', {'job_id': jid})
+    print(json.dumps([reply['state'], reply.get('retry_at')]))
+finally:
+    app.close()
+"""
+        for _ in range(2):
+            result = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", "-c", child,
+                                     str(self.root), str(self.now), jid], cwd=Path(__file__).resolve().parents[1],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), ["RETRY_LATER", deadline])
+        self.assertEqual(sum(call[1] == path for call in self.calls), 1)
+        self.now = deadline
+        self.truncate = None
+        self.delays.clear()
+        self.assertEqual(self.call("fetch", job_id=jid)["state"], "FETCHED")
+        self.assertEqual(sum(call[1] == path for call in self.calls), 2)
 
     def test_truncated_json_cannot_confirm_submission_or_release_reservation(self):
         model = "krea2-gonzalomo-v4-snapshot"

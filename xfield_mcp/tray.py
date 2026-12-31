@@ -1,10 +1,9 @@
-"""Native per-process Windows entry point. Only this UI accepts a binding code."""
+"""Native per-process Windows entry point for one-use panel links."""
 import os
-import re
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
-from tkinter import messagebox, simpledialog
+from tkinter import messagebox
 
 import win32api
 import win32con
@@ -33,7 +32,7 @@ def _menu(title, actions, ready):
         elif msg == callback and lp in (win32con.WM_RBUTTONUP, win32con.WM_LBUTTONUP):
             menu = win32gui.CreatePopupMenu()
             try:
-                for identifier, name in ((1, "Открыть панель"), (2, "Привязать вкладку"), (3, "Завершить сеанс")):
+                for identifier, name in ((1, "Открыть панель"), (3, "Завершить сеанс")):
                     win32gui.AppendMenu(menu, win32con.MF_STRING, identifier, name)
                 win32gui.SetForegroundWindow(hwnd)
                 x, y = win32gui.GetCursorPos()
@@ -73,25 +72,24 @@ def _menu(title, actions, ready):
             win32gui.UnregisterClass(cls.lpszClassName, instance)
 
 
+def open_panel(panel, *, parent=None):
+    url = panel.open_url()
+    try:
+        os.startfile(url)
+    except OSError:
+        panel.discard_open_url(url)
+    else:
+        return
+    # Show the dialog outside the handler so a Tk error cannot chain the URL-bearing exception.
+    messagebox.showerror("XField Manual", "Не удалось открыть панель в браузере. Проверьте браузер по умолчанию и повторите попытку.",
+                         parent=parent)
+
+
 def run_tray(panel, stop, run):
     root = tk.Tk()
     root.withdraw()
     title = f"XField Manual · {panel.session}"
     ready, actions = SimpleQueue(), SimpleQueue()
-    binding = False
-
-    def bind():
-        nonlocal binding
-        binding = True
-        try:
-            code = simpledialog.askstring(title, "Код вкладки (8 цифр). Вводите его только в этом окне Windows.", parent=root)
-            if code is not None and not (re.fullmatch(r"[0-9]{8}", code) and panel.bind(code)):
-                messagebox.showerror(title, "Код неверен, истёк или уже использован. Проверьте сеанс и лимит попыток.", parent=root)
-        except tk.TclError:
-            if not (run.done() or stop.is_set()):
-                raise
-        finally:
-            binding = False
 
     # Tk's Tcl message pump cannot dispatch a pywin32 Python WNDPROC safely.
     with ThreadPoolExecutor(1, thread_name_prefix="xfield-tray") as worker:
@@ -104,7 +102,7 @@ def run_tray(panel, stop, run):
 
             def check():
                 if run.done() or stop.is_set() or menu.done():
-                    root.destroy()  # Also releases an open binding dialog on stdio EOF.
+                    root.destroy()
                     return
                 root.after(100, check)
                 while True:
@@ -113,9 +111,7 @@ def run_tray(panel, stop, run):
                     except Empty:
                         return
                     if choice == 1:
-                        os.startfile(panel.origin + "/")
-                    elif choice == 2 and not binding:
-                        bind()
+                        open_panel(panel, parent=root)
                     elif choice == 3:
                         stop.set()
                         return

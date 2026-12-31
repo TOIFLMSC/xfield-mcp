@@ -210,10 +210,37 @@ class Contract(Rig, unittest.TestCase):
         with self.assertRaises(Fault) as rejected:
             self.app.owner_decision(b["plan_id"], b["fingerprint"], True)
         self.assertEqual(rejected.exception.code, "STALE_PLAN")
+        self.assertNotIn(b["plan_id"], {plan.plan_id for plan in self.app.review_plans()})
         self.assertEqual(self.call("list_jobs", plan_id=b["plan_id"])["review"]["state"], "STALE_PLAN")
         self.assertEqual(self.submit(b)["state"], "STALE_PLAN")
         self.assertEqual(self.call("list_jobs", plan_id=a["plan_id"])["review"]["job_id"], job["job_id"])
         self.assertEqual(self.transport.count("POST"), 1)
+
+    def test_review_hides_only_invalid_plans_and_keeps_exact_reason(self):
+        for changes, blocker in (({"paused": True}, "PAUSED"),
+                                 ({"paused": False, "enabled": False}, "PAYMENT_DISABLED"),
+                                 ({"enabled": True, "create": 1}, "PRICE_LIMIT"),
+                                 ({"create": 1000, "daily": 1}, "BUDGET_LIMIT")):
+            with self.subTest(blocker=blocker):
+                plan = self.prepare()
+                self.app.journal.save_policy(replace(self.app.journal.policy(), **changes))
+                self.assertNotIn(plan["plan_id"], {item.plan_id for item in self.app.review_plans()})
+                for approved in (False, True):
+                    with self.assertRaises(Fault) as rejected:
+                        self.app.owner_decision(plan["plan_id"], plan["fingerprint"], approved)
+                    self.assertEqual(rejected.exception.code, "POLICY_CHANGED")
+                self.assertEqual(self.call("list_jobs", plan_id=plan["plan_id"])["review"]["state"], "POLICY_CHANGED")
+                current = self.prepare()
+                self.assertIn(current["plan_id"], {item.plan_id for item in self.app.review_plans()})
+                with self.assertRaises(Fault) as blocked:
+                    self.app.owner_decision(current["plan_id"], current["fingerprint"], True)
+                self.assertEqual(blocked.exception.code, blocker)
+                self.app.owner_decision(current["plan_id"], current["fingerprint"], False)
+        expired = self.prepare()
+        self.now = expired["expires_at"]
+        self.assertEqual(self.app.review_plans(), ())
+        self.assertEqual(self.call("list_jobs", plan_id=expired["plan_id"])["review"]["state"], "PLAN_EXPIRED")
+        self.assertEqual(self.transport.count("POST"), 0)
 
     def test_list_jobs_reports_one_snapshot_during_submit(self):
         plan = self.prepare()

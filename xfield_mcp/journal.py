@@ -181,10 +181,12 @@ class Journal:
 
     def confirm_waiting(self, plan, owner):
         with self.transaction() as db:
-            policy = self._policy(db)
-            self._check_dispatch(policy, plan)
+            policy, stamp = self._policy(db), self.now()
+            self._check_plan(policy, plan, stamp)
             self._check_generation(db, plan)
-            if self._budget(db, policy, self.now())["available"] < money_units(plan.amount):
+            units = money_units(plan.amount)
+            policy.check(plan.operation, units, plan.currency)
+            if self._budget(db, policy, stamp)["available"] < units:
                 raise Fault("BUDGET_LIMIT", "Дневного остатка недостаточно для этого плана.")
             db.execute("""INSERT INTO waiting(plan_id,owner,model,amount,currency,expires_at,revision,op_key,generation)
                           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(plan_id) DO NOTHING""",
@@ -192,6 +194,11 @@ class Journal:
                         plan.policy_revision, plan.op_key, plan.generation))
             row = db.execute("SELECT owner,reason FROM waiting WHERE plan_id=?", (plan.plan_id,)).fetchone()
             return row["owner"] == owner and row["reason"] != "REVOKED"
+
+    def check_refusal(self, plan):
+        with self.transaction() as db:
+            self._check_plan(self._policy(db), plan, self.now())
+            self._check_generation(db, plan)
 
     def review_state(self, plan_id, plan, confirmed):
         with self.transaction() as db:
@@ -550,15 +557,16 @@ class Journal:
                 db.execute("UPDATE jobs SET settled_utc=?,settled_day=? WHERE job_id=?", (received, self._day(received), job_id))
             return self._get(db, job_id), code
 
-    def request_cancel(self, job_id):
+    def request_cancel(self, job_id, *, claim):
         with self.transaction() as db:
             job = self._get(db, job_id)
             if not job["request_id"] or job["state"] in TERMINAL or job["cancel_disposition"] is not None:
                 return job, False
             if job["read_only"]:
                 raise Fault("RECOVERY_READ_ONLY", "Восстановленное задание доступно только для чтения.")
-            db.execute("UPDATE jobs SET cancel_disposition='unknown',updated=? WHERE job_id=?", (self.now(), job_id))
-            return self._get(db, job_id), True
+            if claim:
+                db.execute("UPDATE jobs SET cancel_disposition='unknown',updated=? WHERE job_id=?", (self.now(), job_id))
+            return job, True
 
     def record_cancel(self, job_id, disposition, status, retry_after):
         received = self.now()
@@ -582,15 +590,23 @@ class Journal:
             db.execute("UPDATE jobs SET fetch_owner=?,fetch_cycle=COALESCE(fetch_cycle,?) WHERE job_id=?", (attempt, now, job_id))
             return self._get(db, job_id), None
 
+    def defer_fetch(self, job_id, attempt, retry_after):
+        delay = self.retry_delay(retry_after)
+        if delay:
+            deadline = self.now() + delay
+            with self.transaction() as db:
+                db.execute("UPDATE jobs SET fetch_after=MAX(fetch_after,?) WHERE job_id=? AND fetch_owner=?",
+                           (deadline, job_id, attempt))
+
     def finish_fetch(self, job_id, attempt, result, retry_after):
         with self.transaction() as db:
             job = self._get(db, job_id)
             if job["fetch_owner"] != attempt:
                 raise self.unavailable()
-            code, after, failures, cycle = None, 0, 0, None
+            code, after, failures, cycle = None, job["fetch_after"], 0, None
             if retry_after is not None:
                 now, failures = self.now(), job["fetch_failures"] + 1
-                after = now + self.backoff(failures, retry_after)
+                after = max(after, now + self.backoff(failures, retry_after))
                 if failures > 5 or now - job["fetch_cycle"] >= self._policy(db).wait:
                     code, failures = "WAIT_TIMEOUT", 0
                 else:

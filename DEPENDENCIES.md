@@ -1,6 +1,10 @@
 # Зависимости и лицензии
 
-[`requirements-win312.txt`](requirements-win312.txt) фиксирует версии и SHA-256 колёс PyPI для Windows x64 и CPython 3.12. Пакет не содержит колёс, сторонних бинарников или скопированного исходного кода. Установленные колёса содержат собственные файлы лицензий в `.dist-info\licenses`.
+[`requirements-win312.txt`](requirements-win312.txt) фиксирует версии и SHA-256 колёс PyPI для Windows x64 и CPython 3.12. Установленные колёса содержат собственные файлы лицензий в `.dist-info\licenses`.
+
+Панель использует локальный комплект [Fine Design](xfield_mcp/family/manifest.json): общие стили и компоненты, [Inter Latin и Cyrillic](xfield_mcp/family/assets/LICENSE-inter.txt) и [значки Lucide](xfield_mcp/family/assets/LICENSE-lucide.txt). Распространяйте обе лицензии вместе с комплектом. Для обновления пересоберите `node tools/build-portable.mjs` в Fine Design, проверьте контрольные суммы из манифеста и перенесите его, `family.css`, `family.js` и `assets/` вместе. При изменении шрифтов отдельно проверьте их происхождение и контрольные суммы в проверке исходников.
+
+Оба файла Inter 4.001 совпадают с [@fontsource-variable/inter 5.2.5](https://www.npmjs.com/package/@fontsource-variable/inter/v/5.2.5). Уведомление из метаданных обоих шрифтов: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter). Лицензия: SIL Open Font License 1.1.
 
 | Назначение | Пакеты | Лицензии по метаданным колёс |
 | --- | --- | --- |
@@ -14,4 +18,4 @@
 | Транзитивные | `opentelemetry-api`, `python-multipart`; `cryptography` | Apache-2.0; Apache-2.0 OR BSD-3-Clause соответственно |
 | Транзитивные | `cffi`; `typing-extensions` | MIT-0; PSF-2.0 соответственно |
 
-При отдельном распространении готового окружения или колёс нужно проверить условия вложенных библиотек и сохранить их уведомления, в частности для FFmpeg, кодеков, Pillow и pywin32. Эта поставка включает только исходники пакета и lock-файл.
+При отдельном распространении готового окружения или колёс нужно проверить условия вложенных библиотек и сохранить их уведомления, в частности для FFmpeg, кодеков, Pillow и pywin32. Окружение и колёса не входят в поставку.

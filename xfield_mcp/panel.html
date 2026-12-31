@@ -1,22 +1,129 @@
 <!doctype html>
 <html lang="ru">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>XField · Manual</title><script src="/panel.js" defer></script></head>
-<body>
-<h1>XField · Manual</h1>
-<p id="connection" role="status">Открываем локальный канал.</p>
-<p id="read-status" role="status"></p>
-<p id="notice" role="status"></p>
-<button id="reconnect" type="button" hidden>Получить новый код</button>
-<main id="private" hidden>
-<p id="budget"></p>
-<h2>Планы этой сессии</h2><ul id="plans"></ul>
-<section id="review" aria-label="Проверка снимка"></section>
-<h2>Разрешённые планы общего журнала</h2><ul id="waiting"></ul>
-<h2>Общие задания</h2><ul id="jobs"></ul>
-<details id="settings"><summary>Лимиты и пауза</summary>
-<p>Суммы в сотых долях валюты. Сохранение новых условий аннулирует прежние планы.</p>
-<div id="fields"></div><button type="button" id="save">Сохранить лимиты</button>
-</details>
-</main>
-</body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>XField · Manual</title>
+  <link rel="stylesheet" href="/family/family.css">
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/family/family.js" defer></script>
+  <script src="/panel.js" defer></script>
+</head>
+<body class="fd fd-xfield">
+  <header class="bar">
+    <button id="queue-menu" class="tool" type="button" aria-haspopup="dialog" aria-controls="queue-drawer" hidden>Очередь</button>
+    <h1 class="brand">
+      <svg aria-hidden="true" viewBox="0 0 30 30" width="30" height="30" fill="currentColor"><path d="M1 4h7l21 22h-7zM21 4h8l-9 10-4-4zM10 16l4 4-6 6H1z"/></svg>
+      XField
+    </h1>
+    <span class="crumb">Проверка задач</span>
+    <div class="bar-tools">
+      <div id="profile" hidden><span id="profile-mode"></span><span id="profile-pause"></span><span id="profile-budget"></span><span id="profile-slots" role="img" aria-describedby="profile-slots-help"></span>
+        <span id="profile-slots-help" class="sr-only">Предел параллельных заданий. Задания с неизвестным исходом отправки занимают место до сверки.</span>
+      </div>
+      <button id="settings-open" class="tool" type="button" aria-haspopup="dialog" hidden>Лимиты</button>
+    </div>
+  </header>
+  <div id="messages">
+    <p id="connection" role="status">Открываем локальный канал.</p>
+    <p id="read-status" role="status" tabindex="-1"></p>
+    <p id="notice" role="status"></p>
+    <button id="reconnect" type="button" hidden>Восстановить связь</button>
+  </div>
+  <main id="private" hidden>
+    <div id="queue-slot">
+      <aside id="queue" aria-labelledby="queue-title">
+        <div class="queue-heading">
+          <h2 id="queue-title" tabindex="-1">Очередь <span id="queue-count" class="count"></span></h2>
+          <button id="queue-close" class="tool" type="button" aria-label="Закрыть очередь">Закрыть</button>
+        </div>
+        <details class="id-search">
+          <summary>Найти по ID</summary>
+          <form id="id-search">
+            <label class="sr-only" for="lookup-id">Точный ID плана или задания</label>
+            <input id="lookup-id" type="search" placeholder="ID плана или задания" required autocomplete="off" spellcheck="false">
+            <button class="tool" type="submit">Найти</button>
+          </form>
+          <p id="id-search-status" class="hint" role="status"></p>
+        </details>
+        <p id="queue-empty" class="quiet">Очередь пуста</p>
+        <ul id="plans" aria-label="Планы этой сессии"></ul>
+        <ul id="waiting" aria-label="Разрешённые планы"></ul>
+        <ul id="jobs" aria-label="Активные задания"></ul>
+        <h3 class="recent-title">Недавние</h3>
+        <ul id="recent" aria-label="Недавние задания"></ul>
+        <p id="recent-empty" class="quiet">Нет завершённых заданий</p>
+      </aside>
+    </div>
+    <div id="stage-slot">
+      <section id="stage" aria-label="Просмотр входов">
+        <div id="stage-empty" class="empty-stage"><div><h2></h2><p></p></div></div>
+        <div id="viewer" hidden>
+          <div id="canvas" tabindex="0" role="group" aria-label="Просмотр входов; стрелки перемещают увеличенные кадры">
+            <div class="photo"><img alt=""></div>
+            <div class="photo second" hidden><img alt=""></div>
+            <input id="split" type="range" min="5" max="95" value="50" aria-label="Граница сравнения" hidden>
+            <span id="split-line" aria-hidden="true" hidden></span>
+          </div>
+          <div id="result-views" class="segments" role="group" aria-label="Кадр" hidden>
+            <button id="single-button" type="button" aria-pressed="true">Исходник</button>
+            <button id="result-button" type="button" aria-pressed="false">Результат</button>
+            <button id="compare-button" type="button" aria-pressed="false">Сравнить</button>
+          </div>
+          <div id="compare-modes" class="segments" role="group" aria-label="Сравнение" hidden>
+            <button id="wipe-button" type="button" aria-pressed="false">Шторка</button>
+            <button id="pair-button" type="button" aria-pressed="false">Рядом</button>
+          </div>
+          <div class="captions"><span id="caption-first" class="caption" aria-hidden="true"></span><span id="caption-second" class="caption" aria-hidden="true" hidden></span></div>
+          <div class="view-tools" role="group" aria-label="Масштаб превью">
+            <button id="zoom-out" type="button" aria-label="Уменьшить">−</button>
+            <output id="scale-value" aria-label="Масштаб первого превью" aria-live="off"></output>
+            <button id="zoom-in" type="button" aria-label="Увеличить">+</button>
+            <button id="fit-size" type="button">По центру</button>
+            <button id="actual-size" type="button" aria-label="Масштаб превью 100%">1:1</button>
+            <button id="rotate" type="button" aria-label="Повернуть на 90°">↻</button>
+          </div>
+        </div>
+        <button id="expand-stage" class="tool" type="button" aria-haspopup="dialog" aria-label="Развернуть просмотр" hidden><span aria-hidden="true">⛶</span></button>
+      </section>
+    </div>
+    <aside id="inspector" aria-label="Параметры и решение">
+      <section id="review" aria-label="Карточка решения"></section>
+      <p id="preview-status" class="hint" role="status" hidden></p>
+      <div id="preview-refs" hidden></div>
+    </aside>
+  </main>
+  <dialog id="queue-drawer" aria-labelledby="queue-title"></dialog>
+  <dialog id="stage-dialog" aria-label="Развёрнутый просмотр входов"></dialog>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading">
+      <h2 id="settings-title">Лимиты и пауза</h2>
+      <button id="settings-close" class="tool" type="button" autofocus>Закрыть</button>
+    </div>
+    <div class="settings-body">
+      <section id="budget" aria-label="Локальный бюджет">
+        <div id="budget-totals"></div>
+        <details>
+          <summary>Из чего складывается остаток</summary>
+          <div id="budget-breakdown"></div>
+          <p class="quiet">Локальный лимит не показывает баланс XField.</p>
+        </details>
+      </section>
+      <div id="switches"></div>
+      <div id="fields"></div>
+      <p id="zero-help" class="quiet">Нулевой лимит отключает операцию.</p>
+      <details id="advanced-settings">
+        <summary aria-describedby="advanced-error">Дополнительные настройки</summary>
+        <div id="advanced-fields"></div>
+      </details>
+      <p id="advanced-error" class="field-error" aria-live="polite"></p>
+    </div>
+    <div class="settings-footer">
+      <p class="quiet">Сохранение изменений аннулирует прежние планы. Уже отправленные задания продолжат выполняться.</p>
+      <p id="settings-status" role="status"></p>
+      <p id="settings-write-status" role="status" tabindex="-1"></p>
+      <button type="button" id="save" class="primary" disabled>Сохранить лимиты</button>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -37,3 +37,5 @@ jobs:
         run: .\.venv\Scripts\python.exe -B -S -X utf8 -m tests.offline_acceptance
       - name: Local HTTP tests
         run: .\.venv\Scripts\python.exe -B -X utf8 -m tests.http_acceptance
+      - name: Local Manual channel tests
+        run: .\.venv\Scripts\python.exe -B -X utf8 -m tests.channel_acceptance

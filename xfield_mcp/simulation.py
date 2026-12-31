@@ -178,7 +178,7 @@ class SyntheticTransport:
                 return Reply(200, data | dict(status=status, seed=842) | ({"images": [item]} if kind == "image" else {"video": item}))
             return Reply(404, {})
 
-    def download(self, url, *, check_peer, timeout, before_send=None):
+    def download(self, url, *, check_peer, timeout, before_send=None, on_retry_after=None):
         assert timeout <= 120
         self.download_headers = {}
         check_peer(self.peer)
@@ -186,6 +186,8 @@ class SyntheticTransport:
             return None
         if self.next_download is not None:
             result, self.next_download = self.next_download, None
+            if on_retry_after is not None and result.retry_after:
+                on_retry_after(result.retry_after)
             return result
         kind = urlsplit(url).path.split("/")[1]
         mime, body = _media(kind)
