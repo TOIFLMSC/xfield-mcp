@@ -16,6 +16,12 @@ The loader in [live.py](../xfield_mcp/live.py) accepts a reviewed JSON contract 
 
 Use HTTPS source pages under brutal.ai. Only a subset of JSON Schema 2020-12 is accepted. Explicitly type objects and close each one with `additionalProperties: false`. Define `items` for arrays. Defaults are restricted to direct top-level properties other than the prompt and references. The adapter fills the declared reference field from local files. Do not include arbitrary URLs or credentials.
 
+## Read the catalogs before provisioning
+
+First try [Manual in simulation](../README.md#check-catalogs-in-manual). Before any real read, verify the provider's terms and cost of catalog access and get the account owner's permission. For an authorized read, start Manual with `--manual --catalog --mode live` and no project path. This mode has no MCP session, approval actions, queue or profile storage. Opening the page does not query the provider. Use **Проверить каталоги** and enter the dedicated key only in the masked native dialog. Cancel to skip both requests. Each new check requires a new entry. In a provisioned Manual session, **Каталоги** uses that profile instead.
+
+The check requests only `GET /api/v1/models?kind=image` and `GET /api/v1/models?kind=video` from `xfield.cloud.brutal.ai`. It does not follow redirects, submit sample jobs or test download URLs. Only the initiating tab receives the results. Reloading discards them. The displayed structure omits untrusted values; it is not an importable contract. Review the exact schema separately. Unsupported fields such as `webhook_url` still block use. A catalog match does not establish generation access, confirm a tariff, or test the paid endpoint. Missing price information is unknown, never zero. Do not infer a live rate from simulation.
+
 ## Local provisioning
 
 1. In the checkout, set `$server = (Resolve-Path .\run.py).Path` and `$python = (Resolve-Path .\.venv\Scripts\python.exe).Path`. Then change to the **dedicated working directory** and keep that directory as the process working directory for this profile.

@@ -145,6 +145,40 @@ class Contract(Rig, unittest.TestCase):
         self.transport.replies["GET", "/models?kind=image"] = Reply(503, {})
         self.assertEqual(self.prepare()["state"], "CATALOG_UNAVAILABLE")
 
+    def test_prepare_checks_live_catalog_without_falling_back_to_a_warm_cache(self):
+        route = "/models?kind=image"
+        self.assertEqual(self.call("list_models", kind="image")["state"], "CATALOG")
+        self.assertEqual(self.prepare()["state"], "PREPARED")
+        self.assertEqual(self.transport.count("GET", route), 2)
+        for reply, expected in ((Reply(503, {}), "CATALOG_UNAVAILABLE"),
+                                (Reply(200, {"data": [dict(id=KREA, input_schema={"type": "object"})]}), "UNSUPPORTED_SCHEMA"),
+                                (Reply(200, {"data": {}}), "CATALOG_UNAVAILABLE"),
+                                (Reply(403, {}), "CHECK_ACCESS")):
+            with self.subTest(expected=expected):
+                self.transport.replies["GET", route] = reply
+                before = self.transport.count("GET", route)
+                self.assertEqual(self.prepare()["state"], expected)
+                self.assertEqual(self.transport.count("GET", route), before + 1)
+        self.assertEqual(self.transport.count("GET", "/models?kind=video"), 0)
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_prepare_and_reserve_each_check_once_and_repeat_submit_does_not_read_catalog(self):
+        route = "/models?kind=image"
+        self.call("list_models", kind="image")
+        plan = self.prepare()
+        self.assertEqual(plan["state"], "PREPARED")
+        self.assertEqual(self.transport.count("GET", route), 2)
+        self.assertEqual(self.submit(plan)["state"], "CONSENT_REQUIRED")
+        self.assertTrue(self.approve(plan))
+        self.assertEqual(self.transport.count("GET", route), 2)
+        job = self.submit(plan)
+        self.assertEqual(job["state"], "ACCEPTED")
+        self.assertEqual(self.transport.count("GET", route), 3)
+        self.assertEqual(self.submit(plan)["job_id"], job["job_id"])
+        self.assertEqual(self.transport.count("GET", route), 3)
+        self.assertEqual(self.transport.count("GET", "/models?kind=video"), 0)
+        self.assertEqual(self.transport.count("POST"), 1)
+
     def test_consent_cannot_be_sent_by_mcp_and_expiry_and_refusal_are_closed(self):
         plan = self.prepare()
         self.assertEqual(self.call("submit", plan_id=plan["plan_id"], approved=True)["state"], "INVALID_INPUT")
@@ -345,21 +379,29 @@ class Contract(Rig, unittest.TestCase):
         self.assertEqual(self.transport.count("POST"), 0)
 
     def test_submit_does_not_use_cached_catalog(self):
-        for change in ("removed", "schema", "unavailable"):
+        for change in ("removed", "schema", "unavailable", "denied", "timeout"):
             with self.subTest(change=change):
-                self.now += 301
                 plan = self.prepare()
                 self.assertEqual(plan["state"], "PREPARED", plan)
                 self.assertTrue(self.approve(plan))
                 original = self.transport.maps[KREA]
+                route = "/models?kind=image"
+                before = self.transport.count("GET", route)
                 try:
                     if change == "removed":
                         del self.transport.maps[KREA]
                     elif change == "schema":
                         self.transport.maps[KREA] = replace(original, schema={"type": "object"})
+                    elif change == "timeout":
+                        with patch.object(self.transport, "request", side_effect=TimeoutError):
+                            self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
                     else:
-                        self.transport.replies["GET", "/models?kind=image"] = Reply(503, {})
-                    self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
+                        self.transport.replies["GET", route] = Reply(403 if change == "denied" else 503, {})
+                    if change != "timeout":
+                        self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
+                        self.assertEqual(self.transport.count("GET", route), before + 1)
+                    self.assertEqual(self.submit(plan)["state"], "UNKNOWN_PLAN")
+                    self.assertEqual(self.call("list_jobs")["jobs"], [])
                     self.assertEqual(self.transport.count("POST"), 0)
                 finally:
                     self.transport.maps[KREA] = original

@@ -10,12 +10,13 @@ from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
 from io import StringIO
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from tests.manual_acceptance import loopback_only
+from tests.manual_acceptance import loopback_only, until
 from tests.test_contract import QWEN, Rig
-from xfield_mcp import panel, tray
+from xfield_mcp import panel, server, tray
 from xfield_mcp.adapter import Reply
 
 
@@ -59,7 +60,208 @@ def opening(server):
     return url.fragment.removeprefix("open=")
 
 
+def catalog_result(send, receive):
+    def poll():
+        send("catalog_status")
+        result = receive()
+        return result if result["state"] != "pending" else None
+
+    return until(poll, seconds=4)
+
+
+class CatalogOnly(unittest.TestCase):
+    def test_disconnected_prompt_closes_before_another_tab_can_enter_a_key(self):
+        opened, destroyed, stop = Event(), Event(), Event()
+        dialogs = []
+        wait_visible = tray.simpledialog.Dialog.wait_visibility
+
+        def observe(dialog):
+            dialog.attributes("-alpha", 0)
+            wait_visible(dialog)
+            dialogs.append(dialog)
+            if len(dialogs) == 1:
+                dialog.bind("<Destroy>", lambda event: destroyed.set() if event.widget == dialog else None)
+                opened.set()
+            else:
+                dialog.after(50, dialog.cancel)
+
+        def menu(_, actions, ready):
+            ready.put(0)
+            try:
+                with channel(instance) as (send, receive):
+                    send("catalog")
+                    self.assertEqual(receive()["state"], "pending")
+                    self.assertTrue(opened.wait(3))
+                self.assertTrue(destroyed.wait(3))
+                until(lambda: not instance.catalog_busy.locked(), seconds=2)
+                with channel(instance) as (send, receive):
+                    send("catalog")
+                    self.assertEqual(receive()["state"], "pending")
+                    self.assertEqual(catalog_result(send, receive)["state"], "cancelled")
+            finally:
+                stop.set()
+
+        with (patch("xfield_mcp.transport.HTTPTransport") as transport, patch.object(tray, "_menu", menu),
+              patch.object(tray.os, "startfile"), patch.object(tray.simpledialog.Dialog, "wait_visibility", observe),
+              panel.Panel(None, catalog_mode="live") as instance):
+            tray.run_tray(instance, stop, None)
+            self.assertEqual(len(dialogs), 2)
+            transport.assert_not_called()
+
+    def test_first_check_without_profile_or_stdio(self):
+        def exercise(instance, stop, run):
+            with channel(instance) as (send, receive):
+                send("view")
+                self.assertEqual(receive(), dict(type="view", mode="simulate", catalog_only=True))
+                for verb, fields in [("save_policy", {"values": {}, "action": ""}), ("submit", {}),
+                                     ("review", {"plan_id": "x"}), ("catalog", {"path": "/queue"})]:
+                    send(verb, **fields)
+                    self.assertEqual(receive()["state"], "INVALID_PANEL_REQUEST")
+                send("catalog")
+                self.assertEqual(receive()["state"], "pending")
+                reply = catalog_result(send, receive)
+                self.assertEqual(reply["state"], "ready")
+                self.assertEqual([(c["kind"], c["state"]) for c in reply["catalogs"]], [("image", "ok"), ("video", "ok")])
+                self.assertTrue(any(row["id"] == QWEN and row["schema"] and row["state"] == "unmapped"
+                                    for row in reply["catalogs"][0]["models"]))
+
+        with (patch.object(sys, "argv", ["run.py", "--manual", "--catalog"]),
+              patch.object(tray, "run_tray", side_effect=exercise) as menu,
+              patch.object(server.simulation, "initialize", side_effect=AssertionError),
+              patch.object(server, "run_stdio", side_effect=AssertionError)):
+            self.assertEqual(server.main(), 0)
+            menu.assert_called_once()
+
+    def test_catalog_requires_explicit_manual_and_never_accepts_a_project(self):
+        for args in (["--catalog"], ["--manual", "--catalog", "--project", "demo"],
+                     ["--catalog", "--manual", "--setup"], ["--manual", "--cat"],
+                     ["--manual", "--catalog", "--mode", "unknown"]):
+            with self.subTest(args=args), patch.object(sys, "argv", ["run.py", *args]), redirect_stderr(StringIO()):
+                self.assertEqual(server.main(), 2)
+
+    def test_native_prompt_cancellation_and_reflected_credential(self):
+        # Exercise the prompt handoff with a synthetic transport, no CLI live session or profile.
+        transport = server.simulation.SyntheticTransport(None)
+        marker = "fixture-echo-id"
+        with (patch("xfield_mcp.transport.HTTPTransport", return_value=transport) as factory,
+              panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive)):
+            send("catalog", key=marker)
+            self.assertEqual(receive()["state"], "INVALID_PANEL_REQUEST")
+            for value, expected in ((None, "cancelled"), ("invalid key", "error")):
+                send("catalog")
+                self.assertEqual(receive()["state"], "pending")
+                prompt, _ = instance.key_requests.get(timeout=2)
+                prompt.set_result(value)
+                self.assertEqual(catalog_result(send, receive)["state"], expected)
+            factory.assert_not_called()
+            transport.maps[marker] = transport.maps[QWEN]
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            prompt, _ = instance.key_requests.get(timeout=2)
+            prompt.set_result(marker)
+            self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="error", catalogs=[]))
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            prompt, _ = instance.key_requests.get(timeout=2)
+            prompt.set_result("different-fixture")
+            self.assertEqual(catalog_result(send, receive)["state"], "ready")
+
+
 class SessionAccess(Rig, unittest.TestCase):
+    def test_profile_change_invalidates_pending_catalog_even_after_rotation_back(self):
+        for change in ("key", "revision", "after-read"):
+            with self.subTest(change=change):
+                sent, version = [], ["A"]
+                profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps))
+                connection = SimpleNamespace(check_ready=lambda: (profile, version[0]), credential=lambda: "fixture-only")
+
+                def factory(credential, *, catalog_only):
+                    def request(req, **kwargs):
+                        credential()
+                        sent.append(req.path)
+                        if change == "key":
+                            version[0] = "B"
+                        elif change == "revision":
+                            self.app.journal.update_connection(self.app.journal.policy().revision, lambda: None)
+                        return self.transport.request(req, **kwargs)
+                    return SimpleNamespace(request=request)
+
+                with (patch.object(self.app.adapter, "connection", connection),
+                      patch("xfield_mcp.transport.HTTPTransport", factory), panel.Panel(self.app) as instance,
+                      channel(instance) as (send, receive)):
+                    send("catalog")
+                    self.assertEqual(receive()["state"], "pending")
+                    if change == "after-read":
+                        until(lambda: len(sent) == 2 and not instance.catalog_busy.locked())
+                        version[0] = "C"
+                    self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="changed", catalogs=[]))
+                    self.assertEqual(len(sent), 2 if change == "after-read" else 1)
+
+    def test_catalog_is_private_nonblocking_and_does_not_replay_on_poll(self):
+        plan = self.prepare()
+        self.assertTrue(self.approve(plan))
+        entered, release = Event(), Event()
+        request, calls = self.transport.request, []
+
+        def hold(req, **kwargs):
+            calls.append((req.method, req.path))
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return request(req, **kwargs)
+
+        with (patch.object(self.transport, "request", hold), panel.Panel(self.app) as instance,
+              channel(instance) as (send, receive), channel(instance) as (other, read)):
+            try:
+                send("view")
+                token = receive()["waiting"][0]["action"]
+                self.assertFalse(calls)
+                send("catalog")
+                self.assertEqual(receive()["state"], "pending")
+                self.assertTrue(entered.wait(2))
+                other("catalog")
+                self.assertEqual(read()["state"], "busy")
+                send("revoke", action=token, revoke_id=1)
+                self.assertEqual(receive()["state"], "REVOKED")
+            finally:
+                release.set()
+            self.assertEqual(catalog_result(send, receive)["state"], "ready")
+            other("catalog_status")
+            self.assertFalse(read()["catalogs"])
+            self.assertEqual(calls, [("GET", "/models?kind=image"), ("GET", "/models?kind=video")])
+
+    def test_revoke_bypasses_final_catalog_check_on_same_channel(self):
+        plan = self.prepare()
+        self.assertTrue(self.approve(plan))
+        checking, release = Event(), Event()
+        with panel.Panel(self.app) as instance, channel(instance) as (send, receive):
+            send("view")
+            token = receive()["waiting"][0]["action"]
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            # Drain the single catalog worker before holding only the delivery check.
+            instance.catalog_worker.submit(lambda: None).result(timeout=2)
+            current = instance.catalog_current
+
+            def hold(stamp):
+                checking.set()
+                self.assertTrue(release.wait(5))
+                return current(stamp)
+
+            with patch.object(instance, "catalog_current", hold):
+                try:
+                    send("catalog_status")
+                    self.assertTrue(checking.wait(2))
+                    send("revoke", action=token, revoke_id=7)
+                    self.assertEqual(receive(), dict(type="receipt", state="REVOKED", revoke_id=7))
+                    self.assertEqual(self.submit(plan)["state"], "CONSENT_REVOKED")
+                    self.assertEqual(self.transport.count("POST"), 0)
+                finally:
+                    release.set()
+                self.assertEqual(receive()["state"], "ready")
+            send("catalog_status")
+            self.assertEqual(receive()["state"], "cancelled")
+
     def test_source_label_and_selected_snapshot_stay_in_origin_session(self):
         source = {"id": "T-12345678-1234-1234-1234-123456789abc", "title": "Синтетика <b>"}
         for invalid in (None, source | {"url": "https://example.invalid"}, source | {"id": source["id"] + "\n"},

@@ -145,8 +145,9 @@ class _DeadlineConnection(http.client.HTTPConnection):
 
 
 class HTTPTransport:
-    def __init__(self, credential, *, loopback_port=None):
+    def __init__(self, credential, *, loopback_port=None, catalog_only=False):
         self.credential = credential
+        self.catalog_only = catalog_only
         # Only Python test code supplies this, never the launcher or a profile.
         self.loopback_port = loopback_port
 
@@ -242,7 +243,7 @@ class HTTPTransport:
 
     def request(self, request, *, timeout, attempt=None, before_send=None, on_retry_after=None):
         path, method = request.path, request.method
-        queue_path = API_PATH.fullmatch(path)
+        queue_path = not self.catalog_only and API_PATH.fullmatch(path)
         allowed = ((method == "GET" and (path in ("/models?kind=image", "/models?kind=video")
                                           or queue_path and "/requests/" in path and not path.endswith("/cancel")))
                    or (method == "POST" and queue_path and "/requests/" not in path)
@@ -280,6 +281,8 @@ class HTTPTransport:
             return Reply(response.status, data, after)
 
     def download(self, url, *, check_peer, timeout, before_send=None, on_retry_after=None):
+        if self.catalog_only:
+            raise Fault("UNSAFE_ROUTE")
         target = urlsplit(url)
         path = target.path + ("?" + target.query if target.query else "")
         manager = self._exchange(target.hostname, "GET", path, headers={"Connection": "close", "Accept-Encoding": "identity"},

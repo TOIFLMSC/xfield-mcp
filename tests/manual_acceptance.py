@@ -234,6 +234,54 @@ def reread_queue(tab):
     until(lambda: tab.eval("!pending && !el('read-status').textContent"))
 
 
+def catalog_scenario(port, screens):
+    from unittest.mock import patch
+    from xfield_mcp.panel import Panel
+
+    with Panel(None, catalog_mode="simulate") as instance, closing(ChromeTab(port, instance.open_url())) as tab:
+        until(lambda: tab.eval("document.querySelector('#catalog-check')?.checkVisibility() && !location.hash"))
+        assert tab.eval("el('private').hidden && el('settings-open').hidden && !el('catalog-results').textContent")
+        tab.screenshot(screens, "catalog-first")
+        tab.eval("el('catalog-check').focus()")
+        tab.key("Enter")
+        until(lambda: tab.eval(f"el('catalog-results').textContent.includes('{QWEN}') && "
+                               f"el('catalog-results').textContent.includes('{I2V}')"))
+        assert tab.eval("!document.querySelector('input[type=password]') && !localStorage.length")
+        tab.screenshot(screens, "catalog-checked")
+        tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
+        tab.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
+        assert tab.eval("document.documentElement.scrollWidth === document.documentElement.clientWidth")
+        tab.screenshot(screens, "catalog-narrow")
+        assert tab.click(".catalog-model summary", QWEN)
+        assert tab.eval("document.querySelector('.catalog-model[open] pre').textContent.includes('image_urls')")
+        tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView()")
+        tab.screenshot(screens, "catalog-schema")
+        tab.eval("el('catalog-check').scrollIntoView()")
+        with patch.object(simulation.SyntheticTransport, "request", return_value=simulation.Reply(403, {})):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("document.querySelectorAll('.catalog-group[data-state=denied]').length===2"))
+            assert tab.eval("!document.querySelector('.catalog-model') && el('catalog-status').dataset.state==='error'")
+            tab.screenshot(screens, "catalog-denied")
+        original = simulation.SyntheticTransport.request
+
+        def deny_video(transport, request, **kwargs):
+            if request.path == "/models?kind=video":
+                return simulation.Reply(403, {})
+            return original(transport, request, **kwargs)
+
+        tab.call("Emulation.setDeviceMetricsOverride", width=1100, height=1000, deviceScaleFactor=1, mobile=False)
+        with patch.object(simulation.SyntheticTransport, "request", deny_video):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("el('catalog-status').dataset.state==='partial'"))
+            assert tab.eval("document.querySelector('[data-kind=video]').dataset.state==='denied'")
+            assert tab.click(".catalog-model summary", QWEN)
+            tab.screenshot(screens, "catalog-partial")
+        tab.pointer_click("catalog-check")
+        until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && !!document.querySelector('.catalog-model')"))
+        tab.call("Page.reload")
+        until(lambda: tab.eval("document.querySelector('#catalog-check')?.checkVisibility() && !el('catalog-results').textContent"))
+
+
 async def scenario(root, port, screens):
     transport = simulation.SyntheticTransport(root / "state" / "provider.sqlite3")
 
@@ -266,6 +314,16 @@ async def scenario(root, port, screens):
             for page in (tab, rival, foreign):
                 connected(page)
                 assert page.eval("JSON.parse(sessionStorage.getItem('xfield.manual.tab')).resume.length===43 && !localStorage.length && !document.cookie")
+
+            assert transport.count("GET") == 0
+            tab.pointer_click("catalog-open")
+            assert tab.eval("el('catalog-dialog').open") and transport.count("GET") == 0
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval(f"el('catalog-results').textContent.includes('{QWEN}')"))
+            assert transport.count("GET") == 2 and transport.count("POST") == 0
+            tab.screenshot(screens, "catalog-dialog")
+            tab.key("Escape")
+            until(lambda: tab.eval("!el('catalog-dialog').open && document.activeElement === el('catalog-open')"))
 
             # Apply a default disabled policy and intentionally different budget to one synthetic view.
             until(lambda: foreign.eval("!pending && (()=>{const wire=socket.onmessage;"
@@ -1305,6 +1363,7 @@ def main():
                                     "title=null;if((await handler(event)).input.source_thread.title!=='Тред без названия')return false;"
                                     "fail=true;return reads===3 && (await handler(event)).input.source_thread.title==='Тред без названия';})()",
                                     await_promise=True), "Inactive Amp adapter contract failed"
+                catalog_scenario(port, args.screens)
                 run_stdio(lambda: scenario(project, port, args.screens))
             finally:
                 if chrome.poll() is None and port:

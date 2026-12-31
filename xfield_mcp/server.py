@@ -193,17 +193,28 @@ def setup(project):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="xfield-media-r2", exit_on_error=False, add_help=False)
+    parser = argparse.ArgumentParser(prog="xfield-media-r2", exit_on_error=False, add_help=False, allow_abbrev=False)
     parser.add_argument("--mode", default="simulate")
     parser.add_argument("--provider", default="xfield")
     parser.add_argument("--project", type=Path)
     parser.add_argument("--gui", action="store_true")
     parser.add_argument("--manual", action="store_true")
+    parser.add_argument("--catalog", action="store_true")
     parser.add_argument("--setup", action="store_true")
     try:
         args, extra = parser.parse_known_args()
         if extra or args.manual and (args.gui or args.setup):
             raise Fault("INVALID_INPUT", "Неизвестные аргументы запуска.")
+        if args.catalog:
+            if (not args.manual or args.provider != "xfield" or args.project is not None
+                    or args.mode not in ("simulate", "live")):
+                raise Fault("INVALID_INPUT")
+            from .panel import Panel
+            from .tray import run_tray
+
+            with Panel(None, catalog_mode=args.mode) as panel:
+                run_tray(panel, Event(), None)
+            return 0
         select_mode(args.provider, args.mode, args.project)
         if args.mode == "live" and Path.cwd() != args.project:
             raise Fault("UNSAFE_ROOT", "Рабочий каталог запуска должен совпадать с привязанным корнем.")

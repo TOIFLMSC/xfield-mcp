@@ -3,7 +3,7 @@ import os
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 
 import win32api
 import win32con
@@ -85,6 +85,35 @@ def open_panel(panel, *, parent=None):
                          parent=parent)
 
 
+class CatalogKey(simpledialog.Dialog):
+    def __init__(self, parent, closed):
+        self.closed = closed
+        super().__init__(parent, "XField Manual · Проверка каталога")
+
+    def body(self, master):
+        tk.Label(master, justify="left", text=(
+            "Только чтение моделей изображений и видео на xfield.cloud.brutal.ai.\n"
+            "Введите выделенный ключ для этой проверки. Ключ не сохранится.")).pack()
+        self.entry = tk.Entry(master, show="•", exportselection=False)
+        self.entry.pack(fill="x", pady=6)
+        self.watch = self.after(100, self.check_channel)
+        return self.entry
+
+    def check_channel(self):
+        if self.closed.is_set():
+            self.cancel()
+        else:
+            self.watch = self.after(100, self.check_channel)
+
+    def apply(self):
+        if not self.closed.is_set():
+            self.result = self.entry.get()
+
+    def destroy(self):
+        self.after_cancel(self.watch)
+        super().destroy()
+
+
 def run_tray(panel, stop, run):
     root = tk.Tk()
     root.withdraw()
@@ -100,11 +129,28 @@ def run_tray(panel, stop, run):
                 menu.result()
                 return
 
+            if run is None:
+                open_panel(panel, parent=root)
+
             def check():
-                if run.done() or stop.is_set() or menu.done():
+                if (run is not None and run.done()) or stop.is_set() or menu.done():
                     root.destroy()
                     return
                 root.after(100, check)
+                try:
+                    prompt, closed = panel.key_requests.get_nowait()
+                except Empty:
+                    pass
+                else:
+                    value = None
+                    try:
+                        if not closed.is_set():
+                            value = CatalogKey(root, closed).result
+                    except tk.TclError:
+                        pass  # The owner may have closed the tray while the dialog was open.
+                    finally:
+                        prompt.set_result(value if not closed.is_set() and not stop.is_set() else None)
+                    return
                 while True:
                     try:
                         choice = actions.get_nowait()

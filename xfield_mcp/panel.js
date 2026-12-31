@@ -22,9 +22,10 @@ const maxMoney = 999999999999;
 let draftBase, draftChanges, settingsUncertain, settingsProblem;
 let socket, pending, pendingPlan, queued, revision, policy, policyAction, available;
 let priorityRevoke, revokeSerial = 0, refreshAfterRevoke;
+let catalogTimer, deferredCatalog;
 let selected = tabState.selected, snapshot, expiryTimer, items = new Map(), listing, summaryKey, selectedDetails;
 const reviewedPlans = new Map(); // Display metadata only; decisions still require the live snapshot.
-const reads = new Set(["view", "review", "preview"]);
+const reads = new Set(["view", "review", "preview", "catalog", "catalog_status"]);
 const obsolete = new Set(["POLICY_CHANGED", "STALE_PLAN", "PLAN_EXPIRED"]);
 const budgetChecks = new Set(Array.isArray(tabState.budgetChecks) ? tabState.budgetChecks : []);
 const fd = window.FineDesign;
@@ -282,6 +283,7 @@ function select(id) {
 
 function privateVisible(visible, keepSettings = false) {
     el("private").hidden = el("profile").hidden = el("queue-menu").hidden = el("settings-open").hidden = !visible;
+    el("catalog-open").hidden = !visible;
     el("connection").classList.toggle("sr-only", visible);
     if (!visible) {
         closeDrawer(false);
@@ -290,12 +292,121 @@ function privateVisible(visible, keepSettings = false) {
     }
 }
 
+function resetCatalogCheck() {
+    clearTimeout(catalogTimer);
+    deferredCatalog = undefined;
+    el("catalog-check").disabled = false;
+    if (el("catalog-results").contains(document.activeElement)) el("catalog-check").focus();
+    el("catalog-results").replaceChildren();
+}
+
+function clearCatalog() {
+    el("catalog-dialog").close();
+    el("catalog-only").hidden = true;
+    resetCatalogCheck();
+    el("catalog-status").replaceChildren();
+    delete el("catalog-status").dataset.state;
+}
+
+function catalogView({mode, catalog_only: only = false}) {
+    const parent = el(only ? "catalog-only" : "catalog-dialog");
+    if (el("catalog").parentElement !== parent) {
+        clearCatalog();
+        parent.append(el("catalog"));
+    }
+    el("catalog-only").hidden = !only;
+    el("catalog-close").hidden = el("notice").hidden = only;
+    const hint = mode === "simulate" ? "Имитация. Используются тестовые данные без обращения к XField." : only ?
+        "Подключение к XField. После нажатия кнопки введите ключ только в системном окне." :
+        "Запрос в XField с рабочим профилем.";
+    if (el("catalog-mode").textContent !== hint) el("catalog-mode").textContent = hint;
+}
+
+function catalogGroup(kind, title, catalogs) {
+    const {state, models} = catalogs.find(entry => entry.kind === kind) ?? {state:"error", models:[]};
+    const labels = {ok:`Прочитан · моделей: ${models.length}`, empty:"Каталог пуст", denied:"Доступ запрещён", error:"Ошибка чтения"};
+    const comparison = {match:"Схема совпадает", unmapped:"Нет локальной карты", disabled:"Модель отключена",
+        mismatch:"Схема отличается", invalid:"Некорректные данные"};
+    const section = node("section", "catalog-group", node("h3", "", title), node("p", "catalog-state", labels[state]));
+    section.dataset.kind = kind;
+    section.dataset.state = state;
+    for (const model of models) {
+        const price = model.price_present === true ? "Данные о цене есть, тариф не подтверждён" : "Цена неизвестна";
+        const summary = node("summary", "", node("strong", "", model.id),
+            node("span", "quiet", `${comparison[model.state]} · ${price}`));
+        const details = node("details", "request catalog-model", summary);
+        details.dataset.state = model.state;
+        if (model.schema) details.append(node("p", "", "Только структура схемы, не полный контракт."),
+            node("pre", "catalog-schema", JSON.stringify(model.schema, null, 2)));
+        else details.append(node("p", "quiet", "Структура схемы недоступна."));
+        section.append(details);
+    }
+    return section;
+}
+
+// Yield to queue reads and owner actions without occupying or replacing the queued click.
+function requestCatalog(type) {
+    if (pending || queued || priorityRevoke) {
+        deferredCatalog = type;
+        return;
+    }
+    deferredCatalog = undefined;
+    send({type});
+}
+
+function showCatalog({state, catalogs}) {
+    if (state === "pending") {
+        catalogTimer = setTimeout(() => requestCatalog("catalog_status"), 750);
+        return;
+    }
+    if (state === "changed") resetCatalogCheck();
+    const messages = {busy:"Уже идёт другая проверка. Повторите позже.", cancelled:"Проверка отменена.",
+        changed:"Профиль изменился. Проверьте каталоги заново.",
+        error:"Не удалось проверить каталоги. Попробуйте ещё раз.", ready:"Оба каталога прочитаны.",
+        partial:"Прочитан только один каталог."};
+    if (state === "ready") {
+        const groups = [catalogGroup("image", "Изображения", catalogs), catalogGroup("video", "Видео", catalogs)];
+        el("catalog-results").replaceChildren(...groups);
+        const read = groups.filter(group => ["ok", "empty"].includes(group.dataset.state)).length;
+        state = ["error", "partial", "ready"][read];
+    }
+    const status = el("catalog-status");
+    status.textContent = messages[state] ?? messages.error;
+    status.dataset.state = state;
+    el("catalog-check").disabled = false;
+    if (document.activeElement === status) el("catalog-check").focus({preventScroll:true});
+}
+
+el("catalog-open").onclick = () => {
+    el("catalog-dialog").showModal();
+    el("catalog-title").focus();
+};
+el("catalog-close").onclick = () => el("catalog-dialog").close();
+el("catalog-check").onclick = () => {
+    if (!authorized || el("catalog-check").disabled) return;
+    const status = el("catalog-status");
+    status.textContent = "Проверяем каталоги…";
+    status.dataset.state = "pending";
+    status.focus({preventScroll:true});
+    el("catalog-check").disabled = true;
+    el("catalog-results").replaceChildren();
+    requestCatalog("catalog");
+};
+
 function view(data) {
     el("read-status").textContent = "";
-    const mode = data.mode === "simulate" ? "Имитация" : "Рабочий профиль";
+    const mode = data.mode === "simulate" ? "Имитация" : data.catalog_only ? "XField" : "Рабочий профиль";
     const connection = `Панель подключена. ${mode}.`;
     if (el("connection").textContent !== connection) el("connection").textContent = connection;
-    privateVisible(true);
+    privateVisible(!data.catalog_only);
+    catalogView(data);
+    if (data.catalog_only) {
+        el("connection").classList.add("sr-only");
+        return;
+    }
+    if (policy && policy.revision !== data.policy.revision && el("catalog-status").dataset.state) {
+        showCatalog({state:"changed"});
+    }
     policy = data.policy; policyAction = data.policy_action;
     const b = data.budget;
     available = b.available;
@@ -759,13 +870,14 @@ function disconnect() {
     const uncertain = Boolean(priorityRevoke) || Object.hasOwn(writes, pending);
     const uncertainPlan = priorityRevoke ? priorityRevoke.planId : pendingPlan;
     authorized = false;
-    el("read-status").textContent = !uncertain && pending ? "Чтение прервано. Очередь обновится после восстановления связи." : "";
+    el("read-status").textContent = !uncertain && pending && el("catalog-only").hidden ? "Чтение прервано. Очередь обновится после восстановления связи." : "";
     if (uncertain) lostReply(uncertainPlan);
     else if (queued) reportUnsent(queued, true);
     const hadFocus = document.activeElement !== document.body;
     const editing = el("settings").open;
     if (editing) settingsUncertain ||= pending === "save_policy";
     privateVisible(false, true); el("reconnect").hidden = !(opening || tabState.resume);
+    clearCatalog();
     clearReview();
     for (const id of ["plans", "waiting", "jobs", "recent", "budget-totals", "budget-breakdown", "profile-mode", "profile-pause",
         "profile-budget", "profile-slots", "settings-status"]) el(id).replaceChildren();
@@ -837,7 +949,9 @@ function connect() {
         }
         const request = pending, planId = pendingPlan, version = pendingVersion;
         pending = pendingPlan = undefined;
-        if (data.type === "view") {
+        if (request === "catalog" || request === "catalog_status") {
+            showCatalog(data.type === "catalog" ? data : {state:"error"});
+        } else if (data.type === "view") {
             if (!refreshAfterRevoke) { // This poll began before the revoke receipt; request a fresh one below.
                 view(data);
                 const restore = items.get(restorePlan);
@@ -864,6 +978,7 @@ function connect() {
             } else if (request === "view") {
                 el("read-status").textContent = `Не удалось прочитать очередь: ${data.state}.`;
                 const focused = document.activeElement.closest("#private, dialog, .bar");
+                clearCatalog();
                 clearReview(); privateVisible(false, true);
                 policyAction = undefined;
                 if (el("settings").open && !settingsUncertain) {
@@ -908,6 +1023,7 @@ function connect() {
             send({type:"view"});
         }
         if (!pending && data.type === "view") readPreview();
+        if (deferredCatalog) requestCatalog(deferredCatalog);
         updateActions();
     };
     channel.onclose = ({code}) => {
@@ -926,7 +1042,7 @@ function connect() {
             el("settings").close();
             el("connection").textContent = "Доступ отклонён. Ссылка недействительна или сеанс завершён. Откройте панель из трея XField.";
         } else if (opening || tabState.resume) {
-            el("connection").textContent = "Связь прервана. Восстанавливаем очередь.";
+            el("connection").textContent = "Связь прервана. Восстанавливаем подключение.";
             retryTimer = setTimeout(connect, retryDelay);
             retryDelay = Math.min(10000, retryDelay * 2);
         } else {
@@ -1034,7 +1150,8 @@ if (fd) {
     head.querySelector('[data-fd="menu"]').replaceWith(menu);
     settings.dataset.fd = "demo";
     head.querySelector('[data-fd="demo"]').replaceWith(settings);
-    head.insertBefore(el("profile"), settings);
+    el("catalog-open").dataset.fd = "demo";
+    settings.before(el("profile"), el("catalog-open"));
     document.querySelector(".bar").replaceChildren(head);
 
     function familyControls(markup, ids) {
@@ -1231,7 +1348,7 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", event => {if (event.persisted) connect();});
 document.addEventListener("visibilitychange", () => {if (!document.hidden) connect();});
-setInterval(() => send({type:"view"}), 1200);
+setInterval(() => { if (el("catalog-only").hidden) send({type:"view"}); }, 1200);
 if (tabState.inFlight) lostReply(tabState.inFlight.planId);
 else if (tabState.notice) el("notice").textContent = tabState.notice;
 connect();

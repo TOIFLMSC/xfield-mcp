@@ -94,6 +94,16 @@ def _check_schema(node, *, root=False, ref_field=None, allow_default=False):
         _check_schema(child)
 
 
+def _model_schema_properties(schema, ref_field):
+    _check_schema(schema, root=True, ref_field=ref_field)
+    props = schema["properties"]
+    if (schema.get("type") != "object" or "prompt" not in schema.get("required", [])
+            or props["prompt"].get("type") != "string" or ref_field and ref_field not in props):
+        raise ValueError
+    Draft202012Validator.check_schema(schema)
+    return props
+
+
 @dataclass(frozen=True)
 class Contract:
     account: str
@@ -133,12 +143,7 @@ def read_contract(raw):
                     or op == "image.generate" and field is not None or op == "image.edit" and not 1 <= minimum <= maximum <= 3
                     or type(row["max_pixels"]) is not int or not 0 <= row["max_pixels"] <= 16_777_216):
                 raise ValueError
-            _check_schema(schema, root=True, ref_field=field)
-            props = schema["properties"]
-            if (schema.get("type") != "object" or "prompt" not in schema.get("required", [])
-                    or props["prompt"].get("type") != "string" or field and field not in props):
-                raise ValueError
-            Draft202012Validator.check_schema(schema)
+            props = _model_schema_properties(schema, field)
             tariff = row["tariff"]
             if set(tariff) != {"version", "source", "currency", "expires_at", "unit", "rates"}:
                 raise ValueError
