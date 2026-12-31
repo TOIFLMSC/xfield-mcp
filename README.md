@@ -28,8 +28,8 @@ The server waits for MCP frames on stdin. Starting it in a plain terminal will n
 
 ## First simulated job
 
-1. In the Windows notification area choose **Открыть панель**. From the same tray menu choose **Привязать вкладку** and type the eight digits from the tab into the Windows dialog. Pairing connects that tab. Each job still needs its own decision. A disconnected tab needs fresh pairing.
-2. In **Лимиты и пауза**, configure a synthetic budget. In the **web** form, amounts are integer hundredths. Use `USD`, `Сутки = 500`, `Создание = 100`, `Слоты = 1`, keep `Правка` and `Видео` at zero and leave the status cycle at its default. Enable **Разрешить новые отправки** and save. This example allows up to $1 per simulated image and $5 per day. The native window accepts decimal amounts instead.
+1. In the Windows notification area choose **Открыть панель**. The queue opens without a code. Reloading or reconnecting restores the tab while its original process is alive. For a new tab or process, use the tray again. Keep the one-use opening link private. A browser may copy session storage when duplicating a tab.
+2. Open **Лимиты**. Enter amounts in currency units, using a comma or decimal point. For example, use `USD`, `Суточный предел = 5.00` and `Создание изображения = 1.00`. Leave editing and video at zero. Set **Параллельные задания** to 1 in the additional settings. Enable **Новые отправки**, leave pause off and choose **Сохранить лимиты**. These are simulator limits, not provider prices.
 3. Ask the client to call `list_models` with `{"kind":"image"}`, then `describe_model` for the model below. Call `prepare` with these arguments.
 
 ```json
@@ -48,6 +48,18 @@ The server waits for MCP frames on stdin. Starting it in a plain terminal will n
 5. Have the original client check `list_jobs` with the returned `plan_id`. It may wait for up to 15,000 ms using `wait_ms`. After confirmation, call `submit` once with the same `plan_id`. Some clients require another message after approval.
 6. Use `status` with the returned `job_id`, respecting the polling delay. Call `fetch` on completion. To request cancellation use `cancel` once and check `status` again. The simulator returns synthetic media regardless of the prompt. Stopping the process discards its temporary session.
 
+## Reviewing a job
+
+In Manual Web, the remaining amount is a local limit, not the provider balance. If a plan no longer fits the available budget, select it again after the budget recovers. New limits or a competing submission can invalidate a plan. A refreshed queue never sends a request on its own.
+
+Select a task to see its instruction, inputs, model, count and estimate. Expand **Параметры генерации** for size, aspect ratio, format and model-specific settings. **Полный запрос** shows the request without file bytes. The original session can show these details after approval. Other sessions and restarts do not recover the private request from the journal. After an interrupted action, use **Найти по ID** to check the plan or job before acting again.
+
+An optional `source_thread` object on `prepare` takes an Amp `id` (`T-` plus UUID) and a `title` (1–160 characters). This navigation label is not proof of identity. It is not sent to the provider or saved in the journal. The [optional example](examples/amp-source-thread.ts) is inactive. It expects `mcp__xfield_media_r2__prepare`, whereas the configuration helper prints a server named `xfield`. Verify the actual tool name in your client before adapting the example.
+
+Inspect inputs one at a time. Manual Web does not automatically download completed jobs. Call `fetch` with the `job_id` to save the file. Another session sharing the journal can also fetch it, but only the original session can submit the plan. Only a verified, aligned edit can be compared with its source using **Сравнить**. Unrelated pictures are viewed separately. A missing file or a new session may leave only journal metadata. The panel cannot request arbitrary file paths. Keep the bundled `xfield_mcp/family` assets and licenses together; the browser needs no external font or script host.
+
+A local preflight rejection of `cancel` allows an explicit retry after access is restored. If transmission might have happened, check status instead: `CANCEL_REQUESTED` does not mean cancellation succeeded. A failed download does not cancel the job or release its cost.
+
 ## Boundaries
 
 - No MCP tool can grant approval or raise the owner's limits. Owner decisions apply to a specific request snapshot. Other processes running under the same Windows user remain trusted.
@@ -56,11 +68,14 @@ The server waits for MCP frames on stdin. Starting it in a plain terminal will n
 
 ## Run the checks
 
-Run from the checkout after installation. Both suites create temporary fixtures. No provider account or browser is required.
+Run from the checkout after installation. These suites create temporary fixtures. No provider account or browser is required.
 
 ```powershell
 .\.venv\Scripts\python.exe -B -S -X utf8 -m tests.offline_acceptance
 .\.venv\Scripts\python.exe -B -X utf8 -m tests.http_acceptance
+.\.venv\Scripts\python.exe -B -X utf8 -m tests.channel_acceptance
 ```
 
-The first suite installs a Python audit hook before site packages, blocks Python sockets and DNS, and tests real MCP SDK stdio, job recovery, filesystem checks and concurrent reservations. Windows may skip the file symlink case without the required privilege. Junction and hard link checks require a writable NTFS temporary directory. The second suite permits only local HTTP to `127.0.0.1` and denies DNS in its test guard. These checks do not validate a live account, a browser pairing session or the network behavior of native libraries.
+The first suite installs a Python audit hook before site packages, blocks Python sockets and DNS, and tests real MCP SDK stdio, job recovery, filesystem checks and concurrent reservations. Windows may skip the file symlink case without the required privilege. Junction and hard link checks require a writable NTFS temporary directory. The second suite permits only local HTTP to `127.0.0.1` and denies DNS in its test guard. The third checks the local Manual channel. These checks do not validate a live account or the network behavior of native libraries.
+
+For the optional browser check, run `.\.venv\Scripts\python.exe -B -X utf8 -m tests.manual_acceptance --chrome "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"`. This uses a disposable Chrome profile, a simulated provider and a test controller in place of the tray menu. It does not test automatic continuation by an MCP client.

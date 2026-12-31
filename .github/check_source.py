@@ -1,8 +1,16 @@
 """Check the staged source tree with Python 3.10+ before committing."""
+from hashlib import sha256
 from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
+
+
+# Only the two reviewed Inter subsets may be non-text. A font update needs review.
+FONTS = {
+    "xfield_mcp/family/assets/inter-cyrillic-wght-normal.woff2": "62cc01daef72c3ea76a258445368d2f4ab8d05a91f91c53fd12f7c42e3325942",
+    "xfield_mcp/family/assets/inter-latin-wght-normal.woff2": "f052ee44c3728dfd23aba8a4567150bc314d23903026fbb6ad089422c2df56af",
+}
 
 
 def git(*args):
@@ -25,6 +33,10 @@ def check():
         path = PurePosixPath(raw.decode())
         if mode not in ("100644", "100755") or stage != "0":
             errors.append((path, "unexpected mode or unmerged file"))
+            continue
+        if path.as_posix() in FONTS:
+            if sha256(git("cat-file", "blob", oid)).hexdigest() != FONTS[path.as_posix()]:
+                errors.append((path, "unexpected font checksum"))
             continue
         if (path.suffix.lower() not in {".py", ".mjs", ".js", ".ts", ".jsx", ".tsx", ".css",
                                         ".html", ".json", ".md", ".yml", ".yaml", ".ps1", ".toml", ".txt"}

@@ -3,13 +3,16 @@ import argparse
 import base64
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, closing
+from contextlib import ExitStack, asynccontextmanager, closing
+from dataclasses import asdict
+from io import BytesIO
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
@@ -18,13 +21,15 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from PIL import Image, ImageDraw
 
-from tests.test_contract import TEST_POLICY, QWEN
+from tests.test_contract import I2V, KREA, QWEN, TEST_POLICY
 from xfield_mcp import simulation
+from xfield_mcp.policy import Policy
 from xfield_mcp.stdio_loop import run_stdio
 
 
 HERE = Path(__file__).resolve().parents[1]
 HTTP = build_opener(ProxyHandler({}))
+SQUARE_REF = "square-627-with-a-long-synthetic-filename-for-narrow-preview.png"
 
 
 def loopback_only(event, args):
@@ -47,9 +52,11 @@ def until(probe, seconds=10):
 class ChromeTab:
     """Small synchronous CDP client for the disposable test browser only."""
 
-    def __init__(self, browser_port, url):
+    def __init__(self, browser_port, url=None):
         from urllib.request import Request
-        with HTTP.open(Request(f"http://127.0.0.1:{browser_port}/json/new?{url}", method="PUT"), timeout=5) as reply:
+        base = f"http://127.0.0.1:{browser_port}"
+        endpoint = Request(f"{base}/json/new?about:blank", method="PUT") if url else f"{base}/json/version"
+        with HTTP.open(endpoint, timeout=5) as reply:
             target = json.load(reply)
         path = target["webSocketDebuggerUrl"].split("/devtools/", 1)[1]
         host = f"127.0.0.1:{browser_port}"
@@ -62,7 +69,15 @@ class ChromeTab:
         assert self.file.readline().startswith(b"HTTP/1.1 101 ")
         while self.file.readline() != b"\r\n":
             pass
-        self.call("Emulation.setDeviceMetricsOverride", width=1100, height=1000, deviceScaleFactor=1, mobile=False)
+        if url:
+            self.call("Emulation.setDeviceMetricsOverride", width=1100, height=1000, deviceScaleFactor=1, mobile=False)
+            self.call("Page.navigate", url=url)
+
+    def key(self, key):
+        code = {"Enter": 13, "Escape": 27, "Tab": 9, "ArrowRight": 39}[key]
+        self.call("Input.dispatchKeyEvent", type="keyDown" if key == "Enter" else "rawKeyDown", key=key, code=key,
+                  windowsVirtualKeyCode=code, **({"text": "\r"} if key == "Enter" else {}))
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=key, windowsVirtualKeyCode=code)
 
     def close(self):
         self.file.close()
@@ -76,7 +91,10 @@ class ChromeTab:
         self.sock.sendall(b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
         parts = bytearray()
         while True:
-            flags, size = self.file.read(2)
+            header = self.file.read(2)
+            if len(header) != 2:
+                raise EOFError("DevTools connection closed")
+            flags, size = header
             if size >= 126:
                 size = int.from_bytes(self.file.read(2 if size == 126 else 8), "big")
             parts.extend(self.file.read(size))
@@ -88,37 +106,50 @@ class ChromeTab:
                 assert "error" not in result, method
                 return result["result"]
 
-    def eval(self, expression):
-        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
+    def eval(self, expression, *, await_promise=False):
+        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=await_promise)
         assert "exceptionDetails" not in result, "Browser action failed"
         return result["result"].get("value")
 
-    def click(self, selector, text=""):
-        return self.eval(f"!pending && Array.from(document.querySelectorAll({json.dumps(selector)})).some(b => {{"
-                         f"if (b.disabled || !b.textContent.includes({json.dumps(text)})) return false;"
+    def click(self, selector, text="", *, local=False):
+        guard = "" if local else "!pending && "
+        return self.eval(f"{guard}Array.from(document.querySelectorAll({json.dumps(selector)})).some(b => {{"
+                         f"if (b.disabled || !(b.dataset.plan ?? b.textContent).includes({json.dumps(text)})) return false;"
                          "b.click(); return true;})")
+
+    def pointer_click(self, id, *, selector=None):
+        target = f"document.querySelector({json.dumps(selector)})" if selector else f"el({json.dumps(id)})"
+        point = self.eval(f"(() => {{const b={target}, r=b.getBoundingClientRect();"
+                          "const x=r.x+r.width/2,y=r.y+r.height/2, hit=document.elementFromPoint(x,y);"
+                          "return {x,y,hit:hit?.id,reachable:b.contains(hit)};})()")
+        assert point["reachable"], (id, point)
+        for event in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, x=point["x"], y=point["y"])
 
     def screenshot(self, folder, name):
         if folder:
             folder.mkdir(parents=True, exist_ok=True)
+            self.call("Page.bringToFront")
             (folder / f"manual-{name}.png").write_bytes(base64.b64decode(self.call("Page.captureScreenshot")["data"]))
 
 
 def fixture(root, channel):
-    # Use the same Manual launcher. A test-only file handshake stands in for the native dialog;
-    # the browser cannot use it. The control file is deleted as it is consumed.
+    # Same Manual launcher; disposable control files stand in for os.startfile.
     from xfield_mcp import tray
     from xfield_mcp.server import run_manual
 
     def controller(panel, stop, future):
         channel.with_suffix(".origin").write_text(panel.origin, encoding="ascii")
         while not future.done() and not stop.wait(0.025):
+            if channel.with_suffix(".stop").exists():
+                stop.set()
+                return
             if channel.exists():
-                code = channel.read_text(encoding="ascii")
-                if len(code) != 8:
-                    continue
                 channel.unlink()
-                panel.bind(code)
+                output = channel.with_suffix(".launch")
+                tmp = output.with_suffix(".tmp")
+                tmp.write_text(panel.open_url(), encoding="ascii")
+                tmp.replace(output)
 
     tray.run_tray = controller
     app, transport, _ = simulation.open_session(root)
@@ -130,6 +161,19 @@ def fixture(root, channel):
         return request(snapshot, **kwargs)
 
     transport.request = lose_post_reply
+    download = transport.download
+
+    def colour_corrected_download(url, **kwargs):
+        if channel.name == "first":
+            with Image.open(root / "inputs" / "blue.png") as source:
+                corrected = source.convert("RGB").point(list(range(256)) * 2 + [round(v * 160 / 255) for v in range(256)])
+                output = BytesIO()
+                corrected.save(output, format="PNG")
+            body = output.getvalue()
+            transport.next_download = simulation.Download(200, "image/png", len(body), (body,))
+        return download(url, **kwargs)
+
+    transport.download = colour_corrected_download
     run_manual(app)
 
 
@@ -140,7 +184,7 @@ async def session(root, name):
     params = StdioServerParameters(command=sys.executable, args=args, cwd=HERE)
     with tempfile.TemporaryFile() as stderr:
         async with stdio_client(params, errlog=stderr) as streams, ClientSession(*streams) as client:
-            with anyio.fail_after(45):
+            with anyio.fail_after(180):
                 await client.initialize()
                 origin = until(lambda: control.with_suffix(".origin").read_text(encoding="ascii")
                                if control.with_suffix(".origin").exists() else None)
@@ -149,13 +193,23 @@ async def session(root, name):
         assert not stderr.read(), "Unexpected child diagnostics"
 
 
-def challenge(tab):
-    return until(lambda: tab.eval("document.querySelector('#connection')?.textContent.match(/Код (\\d{8})/)?.[1]"))
+def open_from_tray(control):
+    output = control.with_suffix(".launch")
+    control.touch()
+
+    def read_launch():
+        try:
+            url = output.read_text(encoding="ascii")
+            output.unlink()
+            return url
+        except (FileNotFoundError, PermissionError):
+            return None  # Windows may briefly deny sharing of the disposable handoff file.
+
+    return until(read_launch)
 
 
-def bind(tab, control, code=None):
-    control.write_text(code or challenge(tab), encoding="ascii")
-    until(lambda: tab.eval("!document.querySelector('#private').hidden"))
+def connected(tab):
+    until(lambda: tab.eval("document.querySelector('#private')?.checkVisibility() && !location.hash"))
 
 
 async def call(client, name, **args):
@@ -164,38 +218,319 @@ async def call(client, name, **args):
     return reply.structured_content
 
 
+def assert_plan_badge(tab, plan_id, expected):
+    selector = json.dumps(f'#plans button[data-plan="{plan_id}"]')
+    actual = tab.eval(f"(() => {{const row=document.querySelector({selector}), badge=row?.parentElement.querySelector('.badge');"
+                      "return badge?.checkVisibility() && !row.disabled ? badge.textContent : null;})()")
+    assert actual == expected, (plan_id, actual, expected)
+    tree = tab.call("Accessibility.getFullAXTree")["nodes"]
+    names = [n.get("name", {}).get("value", "") for n in tree if not n["ignored"] and n.get("role", {}).get("value") == "button"]
+    title = tab.eval(f"document.querySelector({selector}).querySelector('strong').textContent")
+    assert any(title in name and expected in name for name in names), (plan_id, expected, names)
+
+
+def reread_queue(tab):
+    until(lambda: tab.eval("!pending && send({type:'view'})"))
+    until(lambda: tab.eval("!pending && !el('read-status').textContent"))
+
+
 async def scenario(root, port, screens):
     transport = simulation.SyntheticTransport(root / "state" / "provider.sqlite3")
 
-    async def prepare(client, prompt):
-        reply = await call(client, "prepare", operation="image.edit", model_id=QWEN, prompt=prompt,
-                           references=["blue.png", "red.png"], parameters={"seed": 0}, ceiling="1", currency="USD")
+    source = {"id": "T-12345678-1234-1234-1234-123456789abc", "title": "Синтетика <b>"}
+
+    async def prepare(client, prompt, operation="image.edit", model=QWEN, refs=("blue.png", "red.png"), seed=0, label=None, extra=None):
+        parameters = {"seed": seed} if seed is not None else {}
+        parameters.update(extra or {})
+        reply = await call(client, "prepare", operation=operation, model_id=model, prompt=prompt,
+                           references=list(refs), parameters=parameters, ceiling="1", currency="USD",
+                           **({"source_thread": label} if label else {}))
         assert reply["state"] == "PREPARED", reply["state"]
         return reply["plan_id"]
 
     async with session(root, "first") as (first, control, origin), session(root, "second") as (second, other, other_origin):
         assert origin != other_origin
         assert len((await first.list_tools()).tools) == 8
-        plan = await prepare(first, "Два синтетических референса: синий, затем красный.")
-        assert (await call(first, "submit", plan_id=plan))["state"] == "CONSENT_REQUIRED"
-        with closing(ChromeTab(port, origin)) as tab, \
-                closing(ChromeTab(port, origin)) as rival, closing(ChromeTab(port, other_origin)) as foreign:
-            code, rival_code = challenge(tab), challenge(rival)
-            assert code != rival_code and tab.eval("document.querySelector('#private').hidden")
-            bind(tab, control, code)
-            assert rival.eval("document.querySelector('#private').hidden")
-            bind(rival, control, rival_code)
-            bind(foreign, other)
+        for path, mime in (("/", "text/html"), ("/panel.js", "text/javascript"), ("/panel.css", "text/css"),
+                           ("/family/family.js", "text/javascript"), ("/family/family.css", "text/css")):
+            with HTTP.open(origin + path, timeout=3) as asset:
+                assert asset.headers.get_content_type() == mime and asset.read()
+                csp = asset.headers["Content-Security-Policy"]
+                styles = next(d.split()[1:] for d in csp.split(";") if d.strip().startswith("style-src "))
+                assert f"{origin}/panel.css" in styles and not any(s in styles for s in ("'unsafe-inline'", "*", "'self'"))
+                assert "default-src 'none';" in csp and "frame-ancestors 'none';" in csp
+        opening = open_from_tray(control)
+        with closing(ChromeTab(port, opening)) as tab, \
+                closing(ChromeTab(port, open_from_tray(control))) as rival, \
+                closing(ChromeTab(port, open_from_tray(other))) as foreign:
+            for page in (tab, rival, foreign):
+                connected(page)
+                assert page.eval("JSON.parse(sessionStorage.getItem('xfield.manual.tab')).resume.length===43 && !localStorage.length && !document.cookie")
+
+            # Apply a default disabled policy and intentionally different budget to one synthetic view.
+            until(lambda: foreign.eval("!pending && (()=>{const wire=socket.onmessage;"
+                                       "socket.onmessage=e=>{const d=JSON.parse(e.data);if(d.type!=='view')return wire(e);"
+                                       "socket.onmessage=wire;window.checkSettingsView=d;};return send({type:'view'});})()"))
+            until(lambda: foreign.eval("!!window.checkSettingsView"))
+            foreign.eval(f"view({{...checkSettingsView,policy:{json.dumps(asdict(Policy()))},"
+                         "budget:{...checkSettingsView.budget,available:123,daily:456,currency:'EUR'}})")
+            assert foreign.click("#settings-open", local=True)
+            assert foreign.eval("[...el('budget-totals').querySelectorAll('strong')].map(n=>n.textContent)") == ["1,23\u00a0EUR", "4,56\u00a0EUR"]
+            assert foreign.eval("el('profile-budget').textContent.endsWith('1,23 EUR')")
+            assert foreign.click("#setting-enabled", local=True)
+            hint = foreign.eval("!el('advanced-settings').open && el('advanced-error').checkVisibility() && "
+                                "el('save').disabled && el('advanced-error').textContent")
+            assert hint and all(name in hint for name in ("валюта", "параллельные задания")), hint
+            foreign.eval("el('advanced-error').scrollIntoView({block:'end'})")
+            foreign.screenshot(screens, "advanced-validation")
+            assert foreign.click("#advanced-settings summary", local=True)
+            until(lambda: foreign.eval("!el('advanced-error').checkVisibility() && errors.currency.checkVisibility() && errors.slots.checkVisibility()"))
+            assert foreign.click("#settings-close", local=True)
+            foreign.eval("el('advanced-settings').open=false;socket.onmessage({data:JSON.stringify(checkSettingsView)});delete window.checkSettingsView")
+
+            assert foreign.click("#settings-open", local=True)
+            foreign.call("Page.bringToFront")
+            edit_before = foreign.eval("policy.edit")
+            assert foreign.eval("(()=>{const wire=socket.onmessage;window.policyFrames={};"
+                                "socket.onmessage=e=>{const d=JSON.parse(e.data);"
+                                "if(d.type==='view'||d.state==='POLICY_SAVED')policyFrames[d.type]=()=>wire(e);else wire(e);};"
+                                "window.normalPolicyFrames=()=>socket.onmessage=wire;"
+                                "inputs.edit.value='8,12';inputs.edit.dispatchEvent(new Event('input'));return true;})()")
+            until(lambda: foreign.eval("!pending && send({type:'view'})"))
+            assert foreign.click("#save", local=True)
+            assert foreign.eval("queued?.[0].type==='save_policy' && [...Object.values(inputs),...Object.values(sliders)].every(e=>e.disabled) && "
+                                "el('settings-close').disabled && el('save').disabled"), "Settings stayed editable while save waited behind a read"
+            foreign.key("Escape")
+            assert foreign.eval("el('settings').open"), "Escape closed the dialog during a queued save"
+            until(lambda: foreign.eval("!!policyFrames.view"))
+            foreign.eval("policyFrames.view()")
+            until(lambda: foreign.eval("!!policyFrames.receipt"))
+            assert foreign.eval("pending==='save_policy' && inputs.paused.disabled && sliders.edit.disabled")
+            foreign.eval("inputs.paused.click()")
+            assert foreign.eval("!inputs.paused.checked && el('settings').open")
+            foreign.screenshot(screens, "limits-saving")
+            foreign.eval("normalPolicyFrames();policyFrames.receipt()")
+            until(lambda: foreign.eval("policy?.edit===812 && !policy.paused && !el('settings').open"))
+            assert foreign.click("#settings-open", local=True)
+            foreign.eval(f"inputs.edit.value=money({edit_before});inputs.edit.dispatchEvent(new Event('input'))")
+            until(lambda: foreign.click("#save"))
+            until(lambda: foreign.eval(f"policy?.edit==={edit_before} && !el('settings').open"))
+
+            plan = await prepare(first, "Два синтетических референса: синий, затем красный.", label=source)
+            assert (await call(first, "submit", plan_id=plan))["state"] == "CONSENT_REQUIRED"
+            with closing(ChromeTab(port, origin)) as stranger:
+                until(lambda: stranger.eval("document.getElementById('connection')?.textContent.includes('Доступ к очереди закрыт')"))
+                assert stranger.eval("el('private').hidden && !sessionStorage.length")
+                stranger.screenshot(screens, "clean-address")
+                for target in (opening, origin + "/#open=" + "z" * 43):
+                    # A fresh document must validate the fragment even on the same origin.
+                    stranger.call("Page.navigate", url="about:blank")
+                    stranger.call("Page.navigate", url=target)
+                    until(lambda: stranger.eval("document.getElementById('connection')?.textContent.includes('Доступ отклонён')"))
+                    assert stranger.eval("el('private').hidden && !sessionStorage.length && !location.hash")
+                stranger.screenshot(screens, "denied")
             assert not foreign.eval("document.querySelector('#plans').children.length")
             assert (await call(second, "list_jobs", plan_id=plan, wait_ms=1000))["review"]["state"] == "NOT_PENDING"
             assert (await call(first, "list_jobs", plan_id=plan, wait_ms=40))["review"]["state"] == "CONSENT_REQUIRED"
+            tab.call("Page.bringToFront")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            assert tab.eval("el('queue') && getComputedStyle(el('queue')).backgroundColor === 'rgb(255, 255, 255)' && el('stage').clientWidth > 500"), "FD-02 desktop shell was not applied"
+            until(lambda: tab.eval("window.FineDesign?.version==='0.3.0' && document.fonts.check('650 14px FDInter','Очередь') && "
+                                   "[...document.fonts].some(f=>f.family==='FDInter' && f.status==='loaded')"))
+            assert tab.eval("['mode','pause','budget','slots'].every(id=>el('profile-'+id).checkVisibility() && el('profile-'+id).textContent) && "
+                            "!!el('profile-budget').querySelector('.lucide-wallet')")
+            compact_slots = tab.eval("el('profile-slots').innerText.trim()")
+            assert tab.eval("(()=>{const n=el('profile-slots'), id=n.getAttribute('aria-describedby'), d=el(id);"
+                            "return !!d && d.parentElement===el('profile') && !d.closest('dialog') && "
+                            "document.querySelectorAll('#'+id).length===1 && d.textContent.includes('занимают место');})()")
             tab.screenshot(screens, "bound")
             for page in (tab, rival):
                 until(lambda: page.click("#plans button"))
                 until(lambda: page.eval("[...document.querySelectorAll('#review img')].filter(i=>i.complete&&i.naturalWidth).length===2"))
+            compact = tab.eval("""(() => {
+                const flags = {slots:!!el('profile-slots').querySelector('svg'),
+                    collapsed:[...el('review').querySelectorAll('details')].some(d=>
+                        d.querySelector('summary').textContent==='Параметры генерации' && !d.open),
+                    thumbnail:getComputedStyle(el('review').querySelector('.ref-list img')).objectFit==='contain'};
+                const img=el('canvas').querySelector('img').getBoundingClientRect(),
+                      tools=document.querySelector('.view-tools').getBoundingClientRect(),
+                      stage=el('stage').getBoundingClientRect();
+                flags.fit=img.width>0 && img.left>=stage.left-.1 && img.right<=stage.right+.1 && img.bottom<=tools.top;
+                return flags;
+            })()""")
+            assert compact == dict(slots=True, collapsed=True, thumbnail=True, fit=True) and compact_slots == "0 / 4", (compact, compact_slots)
+            tree = tab.call("Accessibility.getFullAXTree")["nodes"]
+            assert any(n.get("name", {}).get("value") == "Занято 0 из 4 мест" and not n["ignored"] for n in tree)
+            assert tab.eval("[...el('review').querySelectorAll('dt')].filter(d=>d.checkVisibility()).map(d=>d.textContent).join() === 'Модель,Количество'")
+            assert tab.eval("el('generation-params').innerText==='Параметры генерации'")
+            tab.eval("el('generation-heading').focus()")
+            tab.key("Enter")
+            assert tab.eval("el('generation-params').open && el('generation-params').innerText.includes('Не задан')")
+            assert tab.eval("""(() => {
+                const h=el('generation-heading'), row=el('generation-params').querySelector('dt');
+                const css=getComputedStyle(h), ring=parseFloat(css.outlineWidth)+parseFloat(css.outlineOffset);
+                return h.matches(':focus-visible') && css.outlineStyle!=='none' &&
+                    h.getBoundingClientRect().bottom + ring <= row.getBoundingClientRect().top;
+            })()"""), "Generation focus ring overlaps the first value"
+            reread_queue(tab)
+            assert tab.eval("el('generation-params').open && document.activeElement===el('generation-heading')")
+            tab.screenshot(screens, "generation-open")
+            tab.key("Enter")
+            assert tab.eval("!el('generation-params').open")
             assert tab.eval("[...document.querySelectorAll('figcaption')].map(x=>x.textContent.split(' ')[0])") == ["blue.png", "red.png"]
+            assert tab.eval("el('review-title').textContent") == "Редактирование изображения"
+            assert tab.eval(f"(()=>{{const a=el('plans').querySelector('a'), b=el('review').querySelector('a');"
+                            f"return a.textContent===b.textContent && a.textContent==={json.dumps(source['title'])}"
+                            f"&& a.href==='https://ampcode.com/threads/{source['id']}' && a.target==='_blank'"
+                            "&& a.rel==='noopener noreferrer' && !a.closest('button') && !a.children.length;})()")
+            tab.eval("{const a=el('plans').querySelector('a');window.beforeLink=selectionVersion;"
+                     "a.addEventListener('click',e=>e.preventDefault(),{once:true});a.focus();}")
+            tab.key("Enter")
+            assert tab.eval(f"selected==='{plan}' && selectionVersion===beforeLink && document.activeElement.matches('a.task-source')")
+            assert tab.eval("(()=>{const a=el('plans').querySelector('a'), li=a.closest('li'), b=li.querySelector('button');"
+                            "const title=b.querySelector('strong').getBoundingClientRect(), art=li.querySelector('.job-art').getBoundingClientRect();"
+                            "return li.classList.contains('fd-selected') && !li.querySelector('.technical') && "
+                            "title.left-art.right>=12 && b.getBoundingClientRect().bottom <= a.getBoundingClientRect().top && "
+                            "a.getBoundingClientRect().bottom <= li.querySelector('.badge').getBoundingClientRect().top && "
+                            "a.getBoundingClientRect().width < a.parentElement.getBoundingClientRect().width;})()")
+            tab.pointer_click("plan title", selector="#plans .job strong")
+            until(lambda: tab.eval("selectionVersion===beforeLink+1 && snapshot?.preview==='ready'"))
+            for increment, selector in enumerate(("#plans .job-art", "#plans .badge"), start=2):
+                tab.pointer_click("plan card area", selector=selector)
+                until(lambda: tab.eval(f"selectionVersion===beforeLink+{increment} && snapshot?.preview==='ready'"))
+            tab.eval("el('plans').querySelector('a').addEventListener('click',e=>{e.preventDefault();window.linkHit=true;},{once:true})")
+            tab.pointer_click("thread link", selector="#plans a.task-source")
+            assert tab.eval("linkHit && selectionVersion===beforeLink+3")
+            assert tab.eval("[...el('review').querySelectorAll('dt')].some(e=>e.textContent==='Seed' && e.nextElementSibling.textContent==='0')")
             assert tab.eval("el('review').textContent.includes('Источник тарифа:') && el('review').textContent.includes('за запрос') && el('review').textContent.includes('действует до')")
+            assert tab.eval("JSON.parse(el('request-body').textContent).seed === 0 && JSON.parse(el('request-body').textContent).prompt.includes('синий')")
+            assert tab.eval("document.fonts.status === 'loaded' && getComputedStyle(el('estimate')).fontVariantNumeric.includes('tabular-nums')")
+            decision_rect = tab.eval("[el('allow'),el('deny')].map(b=>{const r=b.getBoundingClientRect();"
+                                     "return [r.top,r.bottom, b===document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)];})")
+            assert all(top >= 0 and bottom <= 900 and hit for top, bottom, hit in decision_rect), decision_rect
             tab.screenshot(screens, "review")
+            tab.eval("window.beforeReload=true")
+            tab.call("Page.reload")
+            until(lambda: tab.eval("!window.beforeReload && document.readyState==='complete'"))
+            connected(tab)
+            until(lambda: tab.eval(f"snapshot?.plan_id==='{plan}' && el('allow')?.disabled===false"))
+            until(lambda: tab.eval("!pending && (()=>{const wire=WebSocket.prototype.send;window.resumedReads=[];"
+                                   "WebSocket.prototype.send=function(raw){const {type}=JSON.parse(raw);"
+                                   "if(type!=='view' && type!=='resume')resumedReads.push(type);wire.call(this,raw);};"
+                                   "window.restoreWire=()=>WebSocket.prototype.send=wire;socket.close();return true;})()"))
+            until(lambda: tab.eval("!authorized"))
+            connected(tab)
+            until(lambda: tab.eval(f"snapshot?.plan_id==='{plan}' && el('allow')?.disabled===false"))
+            reread_queue(tab)
+            assert tab.eval("restoreWire(); JSON.stringify(resumedReads)==='[\"review\"]'")
+            assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONSENT_REQUIRED"
+            assert transport.count("POST") == 0
+            tab.call("Network.enable")
+            tab.call("Network.emulateNetworkConditions", offline=True, latency=0, downloadThroughput=-1, uploadThroughput=-1)
+            tab.eval("(()=>{const schedule=window.setTimeout;window.retryDelays=[];"
+                     "window.setTimeout=(fn, delay, ...args)=>{if(fn===connect){retryDelays.push(delay);delay=180;}"
+                     "return schedule(fn,delay,...args);};window.restoreTimers=()=>window.setTimeout=schedule;socket?.close();})()")
+            # The first timer comes from closing a healthy channel; the next six are failed reconnects.
+            until(lambda: tab.eval("retryDelays.length>=7"))
+            assert tab.eval("JSON.stringify(retryDelays.slice(0,7))==='[1200,2400,4800,9600,10000,10000,10000]'")
+            tab.call("Network.emulateNetworkConditions", offline=False, latency=0, downloadThroughput=-1, uploadThroughput=-1)
+            connected(tab)
+            until(lambda: tab.eval(f"snapshot?.plan_id==='{plan}' && el('allow')?.disabled===false"))
+            tab.eval("restoreTimers()")
+            assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONSENT_REQUIRED"
+            assert transport.count("POST") == 0
+            assert tab.eval("(()=>{const id=document.querySelector('#review .technical summary'), top=()=>el('allow').getBoundingClientRect().top;"
+                            "id.focus();const before=top();id.blur();return before===top();})()"), "Plan ID moved the decision target"
+            assert tab.eval("el('compare-modes').hidden && el('result-views').hidden && el('split').hidden")
+            for control_id in ("wipe-button", "pair-button", "compare-button", "split"):
+                assert not tab.eval(f"el('{control_id}').checkVisibility()")
+                tab.eval(f"el('canvas').focus();el('{control_id}').focus()")
+                assert tab.eval("document.activeElement===el('canvas')")
+                tab.key("Enter")
+            tab.pointer_click("first reference", selector=".ref-list button")
+            ref_pick = "document.querySelector('.ref-list button')"
+            pointer_outline = tab.eval(f"getComputedStyle({ref_pick}).outline")
+            assert tab.eval(f"{ref_pick}.getAttribute('aria-pressed')==='true' && !{ref_pick}.matches(':focus-visible')")
+            tab.screenshot(screens, "reference-selected")
+            tab.eval("el('review').querySelector('a.task-source').focus({preventScroll:true})")
+            tab.key("Tab")
+            assert tab.eval(f"document.activeElement==={ref_pick} && {ref_pick}.matches(':focus-visible') && "
+                            f"{ref_pick}.getAttribute('aria-pressed')==='true'")
+            assert tab.eval(f"getComputedStyle({ref_pick}).outline") != pointer_outline, "Selected frame hides keyboard focus"
+            tab.screenshot(screens, "reference-keyboard-focus")
+            tab.key("Enter")
+            assert tab.eval("el('caption-first').textContent==='blue.png'")
+            until(lambda: tab.eval("parseInt(el('scale-value').textContent)>100"))
+            assert tab.eval("(()=>{const ids=[...document.querySelectorAll('[id]')].map(n=>n.id);"
+                            "return ids.length===new Set(ids).size && el('zoom-out') instanceof HTMLButtonElement;})()")
+            fit = tab.eval("[el('scale-value').textContent, frames[0].style.width, frames[0].style.height]")
+            tab.pointer_click("zoom-in")
+            zoomed = tab.eval("parseFloat(frames[0].style.width)")
+            assert abs(zoomed - float(fit[1][:-2]) * 1.25) < 0.01, (fit, zoomed)
+            until(lambda: tab.eval("!pending && (()=>{const receive=socket.onmessage;"
+                                   "socket.onmessage=e=>{socket.onmessage=receive;window.releaseScaleRead=()=>receive(e);};"
+                                   "window.scaleClicks=[];el('actual-size').addEventListener('click',e=>scaleClicks.push(e.isTrusted));"
+                                   "return send({type:'view'});})()"))
+            until(lambda: tab.eval("pending==='view' && typeof releaseScaleRead==='function'"))
+            assert tab.click("#actual-size") is False, "Legacy helper must report its skipped click, not a scale defect"
+            assert tab.eval("scaleClicks.length===0 && el('scale-value').textContent!=='100%'")
+            tab.pointer_click("actual-size")
+            assert tab.eval("pending==='view' && JSON.stringify(scaleClicks)==='[true]' && el('scale-value').textContent==='100%'")
+            tab.eval("releaseScaleRead()")
+            assert tab.eval("el('scale-value').textContent==='100%'")
+            tab.pointer_click("fit-size")
+            assert tab.eval("[el('scale-value').textContent, frames[0].style.width, frames[0].style.height]") == fit
+            assert tab.eval("el('split').hidden && el('canvas').className==='single'")
+            assert tab.eval("getComputedStyle(el('rotate')).transitionDuration!=='0s'")
+            tab.pointer_click("rotate")
+            assert tab.eval("Math.abs(frames[0].getBoundingClientRect().height / frames[0].getBoundingClientRect().width - 160/112)<.01")
+            for _ in range(3):
+                tab.pointer_click("zoom-in")
+            tab.eval("el('canvas').focus()")
+            tab.key("ArrowRight")
+            assert tab.eval("parseFloat(frames[0].style.getPropertyValue('--pan-x'))>0")
+            tab.pointer_click("first reference", selector=".ref-list button")
+            assert tab.eval("[el('scale-value').textContent, frames[0].style.width, frames[0].style.height]") == fit
+            assert tab.eval("frames[0].style.getPropertyValue('--pan-x')==='0px' && frames[0].style.getPropertyValue('--angle')==='0deg'")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
+            tab.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
+            narrow = tab.eval("({width:innerWidth, client:document.documentElement.clientWidth, "
+                              "scroll:document.documentElement.scrollWidth, motion:getComputedStyle(el('pair-button')).transitionDuration})")
+            assert narrow["width"] == 390 and narrow["client"] == narrow["scroll"] and narrow["motion"] == "0s", narrow
+            tab.pointer_click("actual-size")
+            tab.pointer_click("fit-size")
+            assert tab.eval("el('compare-modes').hidden && el('scale-value').textContent!=='100%'")
+            tab.screenshot(screens, "390-single")
+            tab.call("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=1)
+            touch_y = tab.eval("el('canvas').getBoundingClientRect().bottom - 20")
+            tab.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[dict(x=150, y=touch_y)])
+            tab.call("Input.dispatchTouchEvent", type="touchMove", touchPoints=[dict(x=150, y=touch_y - 78)])
+            tab.call("Input.dispatchTouchEvent", type="touchMove", touchPoints=[dict(x=150, y=touch_y - 152)])
+            tab.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+            until(lambda: tab.eval("window.scrollY > 0"))
+            tab.call("Emulation.setTouchEmulationEnabled", enabled=False)
+            tab.eval("window.scrollTo(0,0)")
+            tab.eval("el('queue-menu').focus()")
+            tab.key("Enter")
+            focus = tab.eval("({open:el('queue-drawer').open, active:document.activeElement.id, visible:document.visibilityState})")
+            assert focus == dict(open=True, active="queue-close", visible="visible"), focus
+            tab.screenshot(screens, "390-queue")
+            tab.key("Escape")
+            until(lambda: tab.eval("!el('queue-drawer').open && document.activeElement===el('queue-menu')"))
+            # The preceding touch fling can continue behind the queue drawer.
+            tab.eval("window.scrollTo({top:0,behavior:'instant'})")
+            until(lambda: tab.eval("window.scrollY===0"))
+            tab.pointer_click("expand-stage")
+            expanded = tab.eval("[el('stage-dialog').open,el('stage').clientWidth,document.documentElement.clientWidth]")
+            assert expanded == [True, 390, 390], expanded
+            tab.key("Escape")
+            until(lambda: tab.eval("!el('stage-dialog').open && document.activeElement===el('expand-stage')"))
+            tab.eval("window.scrollTo(0,0)")
+            tab.screenshot(screens, "390-single-return")
+            assert tab.click("#decision-link", local=True) and tab.eval("document.activeElement===el('decision')")
+            tab.screenshot(screens, "390-decision")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            assert tab.click("#generation-heading", local=True)
             # Keep the second real tab's already-open review until its late click.
             until(lambda: rival.eval("!pending && (()=>{window.actualSend=send;send=(m,...args)=>m.type==='view'?false:actualSend(m,...args);return true;})()"))
             outcomes = []
@@ -207,7 +542,7 @@ async def scenario(root, port, screens):
                 group.start_soon(wait_review)
                 await anyio.sleep(0.15)
                 assert not outcomes
-                until(lambda: tab.eval("(() => { const b=[...document.querySelectorAll('#review button')].find(e=>e.textContent==='Разрешить');"
+                until(lambda: tab.eval("(() => { const b=el('allow');"
                                        "if(!b || b.disabled || pending)return false;b.click();b.click();return true;})()"))
             assert outcomes[0]["review"]["state"] == "CONFIRMED"
             assert transport.count("POST") == 0
@@ -215,24 +550,63 @@ async def scenario(root, port, screens):
             until(lambda: rival.eval("el('notice').textContent.includes('Решение уже принято')"))
             rival.eval("send=actualSend")
             assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONFIRMED"
-            until(lambda: tab.eval("document.querySelector('#waiting button') !== null"))
+            until(lambda: tab.eval("el('revoke') !== null"))
+            until(lambda: tab.eval("!pending && !!previewKey && (!selectedDetails || !el('preview-refs').hidden)"))
+            assert tab.eval("el('review').querySelector('.instruction p')?.textContent === 'Два синтетических референса: синий, затем красный.'"), \
+                "Confirmed plan lost its source instruction after the selected preview loaded"
+            assert tab.eval("el('inspector').querySelectorAll('.refs figure').length===2 && "
+                            "!!el('review').querySelector('a.task-source') && el('estimate').textContent.includes('0,10 USD'.replace(' ','\u00a0'))")
+            assert tab.eval("el('generation-params').open && el('generation-params').innerText.includes('Не задан')"), \
+                "Confirmation cleared generation details expansion"
+            assert tab.click("#generation-heading", local=True)
+            assert tab.click("#selected-request summary", local=True)
+            assert tab.eval("el('selected-request').open && el('selected-request').querySelectorAll('li').length===2 && "
+                            "!JSON.parse(el('selected-request').querySelector('pre').textContent).image_urls")
+            assert tab.click("#selected-request summary", local=True)
             tab.screenshot(screens, "confirmed")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+            tab.eval("el('review').scrollIntoView({block:'start'});window.scrollBy(0,-document.querySelector('.bar').offsetHeight-8)")
+            assert tab.eval("document.documentElement.scrollWidth===390 && [...el('preview-refs').querySelectorAll('button')]"
+                            ".every(b=>b.getBoundingClientRect().height>=44)")
+            tab.screenshot(screens, "390-confirmed")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            tab.eval("window.beforeReload=true")
             tab.call("Page.reload")
-            fresh = challenge(tab)
-            assert fresh != code and tab.eval("document.querySelector('#private').hidden")
-            bind(tab, control, fresh)
-            assert not foreign.eval("el('plans').children.length || el('review').children.length")
-            until(lambda: foreign.eval("!pending && (()=>{const b=el('waiting').querySelector('button');"
-                                       "if(!b)return false;send({type:'view'});b.click();"
-                                       "if(queued?.[0].type!=='revoke')throw Error('not queued');socket.close();return true;})()"))
+            until(lambda: tab.eval("!window.beforeReload && document.readyState==='complete'"))
+            connected(tab)
+            until(lambda: tab.eval(f"selected==='{plan}' && waiting.has('{plan}') && !!el('revoke')"))
+            until(lambda: tab.eval("!!el('selected-request') && !el('preview-refs').hidden"))
+            # Stop polling while the disposable tab is in the background. After
+            # the old 35 s deadline it must still read from the same channel.
+            until(lambda: tab.eval("!pending && (()=>{const original=send;window.idleSocket=socket;"
+                                   "send=()=>false;window.endIdle=()=>{send=original;};return true;})()"))
+            foreign.call("Page.bringToFront")
+            until(lambda: tab.eval("document.hidden"))
+            await anyio.sleep(36)
+            tab.call("Page.bringToFront")
+            assert tab.eval("!document.hidden && socket===idleSocket && socket.readyState===WebSocket.OPEN")
+            tab.eval("endIdle()")
+            reread_queue(tab)
+            assert tab.eval(f"selected==='{plan}' && waiting.has('{plan}') && !!el('revoke')")
+            assert transport.count("POST") == 0
+            tab.screenshot(screens, "resumed")
+            foreign.call("Page.bringToFront")
+            assert not foreign.eval("el('plans').children.length || el('review').querySelector('img')")
+            until(lambda: foreign.click("#waiting button", plan))
+            until(lambda: foreign.eval("!pending && (()=>{const b=el('revoke');"
+                                       "if(!b)return false;const wire=WebSocket.prototype.send;window.unsentRevokes=0;"
+                                       "WebSocket.prototype.send=function(raw){if(JSON.parse(raw).type==='revoke')unsentRevokes++;wire.call(this,raw);};"
+                                       "window.restoreUnsentWire=()=>WebSocket.prototype.send=wire;"
+                                       "send({type:'view'});socket.close();b.click();return true;})()"))
             until(lambda: foreign.eval("!el('reconnect').hidden"))
             assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONFIRMED"
             unsent = foreign.eval("el('notice').textContent")
             foreign.screenshot(screens, "unsent-revoke")
-            assert foreign.click("#reconnect")
-            bind(foreign, other)
+            connected(foreign)
+            assert foreign.eval("restoreUnsentWire();unsentRevokes===0")
             assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONFIRMED"
-            until(lambda: foreign.eval(f"!pending && (()=>{{const b=el('waiting').querySelector('button');"
+            until(lambda: foreign.click("#waiting button", plan))
+            until(lambda: foreign.eval(f"!pending && (()=>{{const b=el('revoke');"
                                        f"if(!b)return false;const token=waiting.get('{plan}');"
                                        "const receive=socket.onmessage;const wire=socket.send;window.revokes=[];"
                                        "socket.send=(raw)=>{const msg=JSON.parse(raw);"
@@ -240,23 +614,132 @@ async def scenario(root, port, screens):
                                        "socket.onmessage=e=>{if(JSON.parse(e.data).type!=='view')return receive(e);"
                                        "socket.onmessage=receive;receive({data:JSON.stringify({type:'error',state:'LOCAL_IO'})});"
                                        "window.injectedReadError=true;};"
-                                       "send({type:'view'});b.click();return queued?.[0].type==='revoke';})()"))
+                                       "send({type:'view'});b.click();return pending==='view' && !!priorityRevoke && window.revokes.length===1;})()"))
             until(lambda: foreign.eval("window.injectedReadError"))
-            assert foreign.eval("window.revokes") == [True], "Queued revocation did not reach the wire once with its original token"
+            assert foreign.eval("window.revokes") == [True], "Priority revocation did not reach the wire once with its original token"
             until(lambda: foreign.eval("el('notice').textContent.includes('отозвано')"))
             until(lambda: foreign.eval("!el('private').hidden && !el('waiting').children.length"))
             foreign.screenshot(screens, "revoked")
+            tab.call("Page.bringToFront")
+            until(lambda: tab.eval("!el('waiting').children.length && !el('selected-request') && !el('review').querySelector('.instruction')"))
             assert (await call(first, "list_jobs", plan_id=plan))["review"]["state"] == "CONSENT_REVOKED"
             assert (await call(first, "submit", plan_id=plan))["state"] == "CONSENT_REVOKED"
             assert transport.count("POST") == 0
             assert plan in unsent and "не отправлен" in unsent and "Ответ потерян" not in unsent, unsent
 
-            second_plan = await prepare(first, "Синтетический результат для выдачи.")
+            revoke_a = await prepare(first, "Отзыв за задержанным чтением.")
+            revoke_b = await prepare(first, "Отзыв при занятой записи.")
+            delayed = await prepare(first, "Задержанный снимок.")
+            for pid in (revoke_a, revoke_b):
+                until(lambda: tab.click("#plans button", pid))
+                until(lambda: tab.click("#allow"))
+                until(lambda: tab.eval(f"waiting.has('{pid}')"))
+            until(lambda: tab.eval("!pending && (()=>{const receive=socket.onmessage;const wire=WebSocket.prototype.send;window.sentRevokes=0;"
+                                   "WebSocket.prototype.send=function(raw){if(JSON.parse(raw).type==='revoke')sentRevokes++;wire.call(this,raw);};"
+                                   "window.restoreRevokeWire=()=>WebSocket.prototype.send=wire;"
+                                   "socket.onmessage=e=>{const kind=JSON.parse(e.data).type;"
+                                   "if(kind==='review')window.releaseReview=()=>receive(e);"
+                                   "else if(kind==='receipt' && sentRevokes===1){"
+                                   "window.releaseReceipt=()=>receive(e);"
+                                   "const msg=JSON.parse(e.data);receive({data:JSON.stringify({...msg,revoke_id:0})});"
+                                   "}else if(kind==='receipt' && sentRevokes===2){window.lostRevoke=()=>receive(e);socket.close();}"
+                                   "else receive(e);};"
+                                   "return true;})()"))
+            until(lambda: tab.click("#plans button", delayed))
+            until(lambda: tab.eval("typeof releaseReview==='function' && pending==='review'"))
+            assert tab.click("#waiting button", revoke_a, local=True)
+            assert tab.click("#revoke", local=True)
+            assert tab.eval(f"pending==='review' && priorityRevoke?.planId==='{revoke_a}' && sentRevokes===1")
+            until(lambda: tab.eval("typeof releaseReceipt==='function' && pending==='review' && !!priorityRevoke"))
+            assert (await call(first, "submit", plan_id=revoke_a))["state"] == "CONSENT_REVOKED"
+            assert transport.count("POST") == 0
+            assert tab.click("#waiting button", revoke_b, local=True)
+            assert tab.eval("el('revoke').disabled && el('review').textContent.includes('Дождитесь') && sentRevokes===1")
+            tab.eval("releaseReceipt()")
+            assert tab.eval(f"pending==='review' && el('notice').textContent.includes('{revoke_a}') && !el('notice').textContent.includes('{revoke_b}')")
+            assert tab.click("#revoke", local=True)
+            until(lambda: tab.eval("!el('reconnect').hidden && sentRevokes===2"))
+            assert tab.eval(f"el('notice').textContent.includes('Ответ потерян') && el('notice').textContent.includes('{revoke_b}')")
+            connected(tab)
+            assert tab.eval(f"(() => {{releaseReview();lostRevoke();restoreRevokeWire();return sentRevokes===2 && !snapshot && "
+                            f"el('notice').textContent.includes('{revoke_b}');}})()")
+            for pid in (revoke_a, revoke_b):
+                assert (await call(first, "list_jobs", plan_id=pid))["review"]["state"] == "CONSENT_REVOKED"
+                assert (await call(first, "submit", plan_id=pid))["state"] == "CONSENT_REVOKED"
+            assert transport.count("POST") == 0
+            until(lambda: tab.click("#plans button", delayed))
+            until(lambda: tab.click("#deny"))
+            until(lambda: tab.eval("!el('plans').children.length && !el('waiting').children.length"))
+
+            # Real snapshots on both generation routes. One owner tab can remove a plan
+            # while the other tab has keyboard focus on either the row or the modal viewer.
+            generate = await prepare(first, "Синтетическая генерация без входов", "image.generate", KREA, (), seed=None)
+            until(lambda: tab.click("#plans button", generate))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            assert tab.eval("el('review-title').textContent") == "Создание изображения"
+            assert tab.eval("[...el('review').querySelectorAll('dt')].some(e=>e.textContent==='Seed' && e.nextElementSibling.textContent==='авто')")
+            assert tab.eval("el('stage-empty').textContent.includes('Без исходных') && el('viewer').hidden")
+            tab.screenshot(screens, "generate")
+            tab.eval("el('plans').querySelector('button').focus()")
+            reread_queue(rival)  # Chrome may throttle the other tab's periodic reads.
+            until(lambda: rival.click("#plans button", generate))
+            until(lambda: rival.click("#deny"))
+            until(lambda: tab.eval("!el('plans').children.length && document.activeElement===el('queue-title')"))
+            assert tab.eval("el('queue-title').getClientRects().length > 0")
+
+            video = await prepare(first, "Синтетическое видео", "video.generate", I2V, (SQUARE_REF,), extra={"orientation": "portrait"})
+            until(lambda: tab.click("#plans button", video))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            assert tab.eval("!el('generation-params').open && [...el('generation-params').querySelectorAll('dt')].some(x=>"
+                            "x.textContent==='Ориентация' && x.nextElementSibling.textContent==='portrait')")
+            assert tab.eval("el('review-title').textContent") == "Создание видео"
+            assert tab.eval("['Длительность','Разрешение','Звук'].every(label=>[...el('review').querySelectorAll('dt')].some(e=>e.textContent===label))")
+            assert tab.eval(f"el('compare-modes').hidden && el('caption-first').textContent === {json.dumps(SQUARE_REF)}")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            until(lambda: tab.eval("frames[0].naturalWidth===627 && innerWidth===1440"))
+            tab.pointer_click("fit-size")
+            square = tab.eval("""(() => {
+                const box=el('canvas').getBoundingClientRect(), img=frames[0].getBoundingClientRect(),
+                      tools=document.querySelector('.view-tools').getBoundingClientRect();
+                return {size:[img.width,img.height], bound:Math.min(box.width,box.height),
+                    offset:Math.abs(img.x + img.width/2 - box.x - box.width/2), over:img.bottom > tools.top};
+            })()""")
+            assert not square["over"] and square["offset"] < .1 and all(abs(n-square["bound"]) < .1 for n in square["size"]), square
+            tab.screenshot(screens, "square-627-fit")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
+            until(lambda: tab.eval("""(() => {
+                const cap=el('caption-first'), img=frames[0].getBoundingClientRect(), box=el('canvas').getBoundingClientRect();
+                return cap.scrollWidth>cap.clientWidth && getComputedStyle(cap).textOverflow==='ellipsis' &&
+                    Math.abs(img.y + img.height/2 - box.y - box.height/2)<.1 && Math.abs(img.height-box.height)<.1;
+            })()"""))
+            tab.eval("window.scrollTo(0,0)")
+            tab.screenshot(screens, "390-long-filename")
+            until(lambda: tab.click("#expand-stage"))
+            assert tab.eval("el('stage-dialog').open && document.activeElement===el('expand-stage')")
+            rival.eval("window.realDecode=HTMLImageElement.prototype.decode; HTMLImageElement.prototype.decode=()=>Promise.reject(new Error('synthetic decode failure')); true")
+            reread_queue(rival)
+            until(lambda: rival.click("#plans button", video))
+            until(lambda: rival.eval("el('review').textContent.includes('Превью недоступно')"))
+            assert rival.eval("el('allow').disabled && !el('deny').disabled")
+            rival.screenshot(screens, "decode-error")
+            tab.call("Page.bringToFront")
+            until(lambda: rival.click("#deny"))
+            rival.eval("HTMLImageElement.prototype.decode=realDecode")
+            until(lambda: tab.eval("!el('stage-dialog').open && !el('plans').children.length && document.activeElement===el('review-title')"))
+            assert tab.eval("el('review-title').getClientRects().length > 0 && !el('stage').querySelector('img[src]')")
+            tab.screenshot(screens, "390-plan-removed")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            assert transport.count("POST") == 0
+
+            completed_prompt = "Цветокоррекция: тот же кадр, ослабить синий канал. Полная инструкция сеанса."
+            completed_params = {"steps": 35, "image_size": "landscape"}
+            second_plan = await prepare(first, completed_prompt, refs=("blue.png",), label=source, extra=completed_params)
+            duplicate = await prepare(first, completed_prompt, refs=("blue.png",), extra=completed_params)
             tab.call("Page.bringToFront")
             until(lambda: tab.eval("document.visibilityState === 'visible'"))
             until(lambda: tab.click("#plans button", second_plan[:8]))
             # A fresh consent must not go out if its preceding read failed.
-            until(lambda: tab.eval("!pending && (()=>{const b=el('review').querySelector('button');"
+            until(lambda: tab.eval("!pending && (()=>{const b=el('allow');"
                                    "if(!b||b.disabled)return false;const receive=socket.onmessage;"
                                    "socket.onmessage=e=>{if(JSON.parse(e.data).type!=='view')return receive(e);"
                                    "socket.onmessage=receive;receive({data:JSON.stringify({type:'error',state:'LOCAL_IO'})});};"
@@ -267,7 +750,7 @@ async def scenario(root, port, screens):
             until(lambda: tab.eval("!el('private').hidden") and tab.click("#plans button", second_plan[:8]))
             # Drop the decision receipt before the page sees it. A click made while a
             # background read is pending must still reach the server exactly once.
-            until(lambda: tab.eval("(() => {const b=el('review').querySelector('button');"
+            until(lambda: tab.eval("(() => {const b=el('allow');"
                                    "if(!b || b.disabled || pending)return false;"
                                    "const next=socket.onmessage; socket.onmessage=e=>{"
                                    "if(JSON.parse(e.data).type==='receipt')socket.close();else next(e);};"
@@ -277,24 +760,176 @@ async def scenario(root, port, screens):
             tab.screenshot(screens, "disconnected")
             assert transport.count("POST") == 0
             assert (await call(first, "list_jobs", plan_id=second_plan))["review"]["state"] == "CONFIRMED"
+            rival.call("Page.bringToFront")
+            until(lambda: rival.eval(f"!pending && items.has('{duplicate}')"))
+            rival.pointer_click("duplicate plan", selector=f'#plans [data-plan="{duplicate}"]')
+            until(lambda: rival.eval("el('deny') && !el('deny').disabled"))
             job = await call(first, "submit", plan_id=second_plan)
             assert job["state"] == "ACCEPTED" and transport.count("POST") == 1
-            assert tab.click("#reconnect")
-            bind(tab, control)
-            assert tab.eval(f"[...el('jobs').children].some(x=>x.textContent.includes('{second_plan}')"
-                            f"&&x.textContent.includes('{job['job_id']}'))"), "Plan-to-job link missing after reconnect"
+            until(lambda: rival.eval(f"!items.has('{duplicate}') && !el('allow') && !el('deny')"))
+            assert not rival.eval(f"document.querySelector('#plans [data-plan=\"{duplicate}\"]')")
+            tab.call("Page.bringToFront")
+            connected(tab)
+            assert tab.eval(f"[...el('jobs').children].some(x=>x.dataset.plan==='{second_plan}'"
+                            f"&&x.dataset.job==='{job['job_id']}')"), "Plan-to-job link missing after reconnect"
+            tab.eval("window.beforeReload=true")
+            tab.call("Page.reload")
+            until(lambda: tab.eval("!window.beforeReload && document.readyState==='complete'"))
+            connected(tab)
+            assert tab.eval(f"selected==='{second_plan}' && el('notice').textContent.includes('Ответ потерян')"
+                            f"&& el('notice').textContent.includes('{second_plan}')")
+            assert transport.count("POST") == 1
             review = (await call(first, "list_jobs", plan_id=second_plan))["review"]
             assert (review["state"], review["job_id"]) == ("ACCEPTED", job["job_id"])
             remote = await call(second, "list_jobs", plan_id=second_plan)
             assert remote["review"] == review == remote["jobs"][0]
             assert not remote["waiting"] and remote["budget"]["reserved"] == 10
+            until(lambda: tab.click("#jobs button", second_plan, local=True))
+            until(lambda: tab.eval("el('caption-first').textContent==='blue.png'"))
+            assert tab.eval("el('profile-slots').innerText.trim()==='1 / 4' && "
+                            "el('profile-slots').getAttribute('aria-label')==='Занято 1 из 4 мест'")
+            assert tab.eval("el('result-views').hidden && el('compare-modes').hidden")
+            assert tab.eval(f"el('review').querySelector('.instruction p').textContent==={json.dumps(completed_prompt)}")
+            assert not tab.eval("el('generation-params').open")
+            assert tab.click("#generation-heading", local=True)
+            assert tab.click("#selected-request summary", local=True)
             for expected in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
                 assert (await call(first, "status", job_id=job["job_id"]))["state"] == expected
+                reread_queue(tab)
+                assert tab.eval(f"items.get(selected).state==='{expected}' && el('selected-request').open && el('generation-params').open && "
+                                f"el('review').querySelector('.instruction p').textContent==={json.dumps(completed_prompt)}")
+                assert tab.eval("el('result-views').hidden && !frames[1].hasAttribute('src')")
+                if expected == "IN_PROGRESS":
+                    tab.eval("el('selected-request').querySelector('pre').scrollIntoView({block:'nearest'})")
+                    tab.screenshot(screens, "in-progress")
                 if expected != "COMPLETED":
                     await anyio.sleep(2.05)
+            assert tab.click("#selected-request summary", local=True)
+            until(lambda: tab.eval("el('recent').children.length===1 && !el('jobs').children.length"))
+            assert tab.eval("el('result-views').hidden && el('compare-modes').hidden")
             assert (await call(first, "fetch", job_id=job["job_id"]))["state"] == "FETCHED"
             await call(first, "submit", plan_id=second_plan)
             assert (transport.count("POST"), transport.billings()) == (1, 1)
+            until(lambda: tab.eval("el('recent').children.length===1 && !el('jobs').children.length"))
+            assert tab.eval("el('recent').querySelectorAll('[aria-label=Выполнено]').length===1 && !el('recent').textContent.includes('Выполнено')")
+            until(lambda: tab.eval("!el('result-views').hidden && el('compare-modes').hidden && !el('compare-button').hidden"))
+            assert tab.eval("el('review').textContent.includes('Выполнено') && el('caption-first').textContent==='blue.png'")
+            tab.pointer_click("result-button")
+            assert tab.eval("el('caption-first').textContent!=='blue.png' && el('compare-modes').hidden")
+            tab.pointer_click("compare-button")
+            assert tab.eval("!el('compare-modes').hidden && !el('split').hidden")
+            tab.eval("el('split').focus()")
+            tab.key("ArrowRight")
+            assert tab.eval("Number(el('split').value)>50 && el('split').matches(':focus-visible')")
+            assert tab.eval("[...el('canvas').querySelectorAll('.photo')].every(p=>getComputedStyle(p).clipPath.startsWith('inset('))")
+            samples = tab.eval("(()=>{const r=el('canvas').querySelector('img').getBoundingClientRect();"
+                               "return [[.25,.5],[.7,.5],[.96,.03]].map(([x,y])=>[Math.round(r.x+r.width*x),Math.round(r.y+r.height*y)]);})()")
+            with Image.open(BytesIO(base64.b64decode(tab.call('Page.captureScreenshot')['data']))) as frame:
+                pixels = [frame.getpixel(tuple(point))[:3] for point in samples]
+            assert pixels == [(0, 0, 255), (0, 0, 160), (255, 255, 160)], pixels
+            tab.screenshot(screens, "wipe")
+            tab.pointer_click("actual-size")
+            assert tab.eval("el('scale-value').textContent==='100%'")
+            reread_queue(tab)
+            assert tab.eval("el('scale-value').textContent==='100%' && !el('split').hidden")
+            tab.pointer_click("fit-size")
+            assert tab.eval("el('scale-value').textContent!=='100%'")
+            tab.pointer_click("pair-button")
+            assert tab.eval("el('pair-button').getAttribute('aria-pressed')==='true'")
+            tab.pointer_click("actual-size")
+            assert tab.eval("el('scale-value').textContent==='100%'")
+            tab.pointer_click("zoom-in")
+            assert tab.eval("parseInt(el('scale-value').textContent)>100")
+            tab.screenshot(screens, "pair")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
+            tab.pointer_click("wipe-button")
+            tab.pointer_click("actual-size")
+            tab.pointer_click("fit-size")
+            assert tab.eval("el('wipe-button').getAttribute('aria-pressed')==='true' && el('scale-value').textContent!=='100%'")
+            tab.screenshot(screens, "390-wipe")
+            tab.pointer_click("pair-button")
+            tab.screenshot(screens, "390-pair")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            tab.pointer_click("fit-size")
+            pair_fit = tab.eval("""(() => {
+                const box=frames[1].parentElement, r=box.getBoundingClientRect(), img=frames[1].getBoundingClientRect();
+                const divider=parseFloat(getComputedStyle(box).borderLeftWidth);
+                return {divider, left:img.left-r.left-divider, right:r.right-img.right};
+            })()""")
+            tab.screenshot(screens, "pair-fit")
+            until(lambda: tab.eval(f"el('review').querySelector('.instruction p')?.textContent==={json.dumps(completed_prompt)}"))
+            assert tab.eval(f"(()=>{{const tech=el('review').querySelector('.technical'); tech.open=true;"
+                            f"const d=[...tech.querySelectorAll('dd')].find(x=>x.previousElementSibling.textContent==='Задание'), r=document.createRange();"
+                            f"r.selectNodeContents(d);return d.textContent==='{job['job_id']}' && r.getClientRects().length===1;}})()")
+            tab.eval("el('review').querySelector('.technical').open=false")
+            assert tab.eval("Object.fromEntries([...el('generation-params').querySelectorAll('dt')]"
+                            ".filter(x=>['Шаги','Разрешение'].includes(x.textContent))"
+                            ".map(x=>[x.textContent,x.nextElementSibling.textContent]))") == {"Шаги": "35", "Разрешение": "landscape"}
+            assert tab.click("#selected-request summary", local=True)
+            raw = tab.eval("el('selected-request').open && el('selected-request').querySelector('pre').textContent")
+            assert json.loads(raw) == {"prompt": completed_prompt, "seed": 0, **completed_params}, raw
+            tab.eval("el('selected-request').scrollIntoView({block:'nearest'})")
+            tab.screenshot(screens, "completed-request")
+            assert tab.click("#selected-request summary", local=True)
+            tab.pointer_click("wipe-button")
+            assert tab.eval("!el('split').hidden && el('caption-first').title && el('caption-second').title")
+            no_inputs = await prepare(first, "Проверка пустой сцены после шторки", "image.generate", KREA, (), seed=None)
+            until(lambda: tab.click("#plans button", no_inputs))
+            until(lambda: tab.eval("el('viewer').hidden && !el('stage-empty').hidden && !!el('deny')"))
+            empty_captions = tab.eval("['caption-first','caption-second'].map(id=>[el(id).textContent,el(id).title])")
+            tab.screenshot(screens, "no-input-after-wipe")
+            assert (pair_fit["divider"] == 1 and abs(pair_fit["left"]) < .05 and abs(pair_fit["right"]) < .05
+                    and empty_captions == [["", ""], ["", ""]]), (pair_fit, empty_captions)
+            assert tab.click("#deny")
+            until(lambda: tab.click("#recent button", second_plan, local=True))
+            until(lambda: tab.eval("!!resultFrame && !el('result-views').hidden"))
+            foreign.call("Page.bringToFront")
+            reread_queue(foreign)
+            until(lambda: foreign.click("#recent button", second_plan, local=True))
+            until(lambda: foreign.eval("selectedDetails===null && !pending"))
+            assert foreign.eval("!el('selected-request') && !el('review').querySelector('.instruction, a.task-source') && "
+                                "el('preview-refs').hidden && el('review').textContent.includes('Снимок запроса недоступен') && "
+                                "el('review-title').textContent==='Задание XField' && !el('review').querySelector('.task-source') && "
+                                "el('review').textContent.split('test-qwen-edit').length===2 && !!el('estimate')")
+            foreign.screenshot(screens, "unavailable-snapshot")
+            tab.call("Page.bringToFront")
+            tree = tab.call("Accessibility.getFullAXTree")["nodes"]
+            assert len([n for n in tree if n.get("role", {}).get("value") == "image"
+                        and n.get("name", {}).get("value") == "Выполнено" and not n["ignored"]]) == 1
+            tab.screenshot(screens, "recent")
+            served_result = tab.eval("resultFrame")
+            output, = (root / "outputs").rglob("*.png")
+            output.unlink()
+            until(lambda: tab.eval("el('result-views').hidden && el('compare-modes').hidden && !frames[1].hasAttribute('src')"))
+            until(lambda: tab.click("#recent button", second_plan, local=True))
+            until(lambda: tab.eval("!el('preview-status').hidden && el('caption-first').textContent==='blue.png'"))
+            assert tab.eval("el('result-views').hidden && !frames[1].hasAttribute('src')")
+            # A is the real reply after unlink. Replay the previously verified B with
+            # a held decode, then apply the same A frames with a different explanation.
+            race = tab.eval(f"""(async()=>{{
+                const result = {json.dumps(served_result)};
+                const a = {{plan_id:selected, operation:'image.edit', details:selectedDetails, references, result:null, comparable:false,
+                    reason:'Файл больше не доступен.'}};
+                const decode = HTMLImageElement.prototype.decode;
+                let release;
+                HTMLImageElement.prototype.decode = function() {{
+                    // The browser already decoded both images above; control only completion order.
+                    if (this.src !== result.preview) return Promise.resolve();
+                    return new Promise(resolve => release = resolve);
+                }};
+                try {{
+                    const b = showPreview({{...a,result,comparable:true,reason:''}}, selectionVersion);
+                    if (!release) throw Error('Result decode was not held');
+                    await showPreview(a, selectionVersion);
+                    const reason = el('preview-status').textContent;
+                    release();
+                    await b;
+                    return {{reason, finalReason:el('preview-status').textContent, result:!!resultFrame,
+                        hidden:el('result-views').hidden && el('compare-modes').hidden && !frames[1].hasAttribute('src')}};
+                }} finally {{ HTMLImageElement.prototype.decode = decode; }}
+            }})()""", await_promise=True)
+            assert race == dict(reason="Файл больше не доступен.", finalReason="Файл больше не доступен.",
+                                result=False, hidden=True), race
 
             unknown = await prepare(first, "Неизвестный исход")
             until(lambda: tab.click("#plans button", unknown))
@@ -305,10 +940,33 @@ async def scenario(root, port, screens):
             same = (await call(second, "list_jobs", plan_id=unknown))["review"]
             assert (same["state"], same["job_id"], same["plan_id"]) == ("UNKNOWN_SUBMISSION", lost["job_id"], unknown)
             assert same == (await call(first, "submit", plan_id=unknown))
-            until(lambda: tab.eval(f"el('jobs').children.length===2 && [...el('jobs').children].some(x=>"
-                                   f"x.textContent.includes('{unknown}')&&x.textContent.includes('{lost['job_id']}')"
-                                   "&&x.textContent.includes('не отправляйте снова'))"))
+            until(lambda: tab.eval(f"el('jobs').children.length===1 && [...el('jobs').children].some(x=>"
+                                   f"x.dataset.plan==='{unknown}'&&x.dataset.job==='{lost['job_id']}')"))
+            # Selecting a job is local even if the queue update just started a preview read.
+            tab.eval(f"document.querySelector('.id-search').open=true;el('lookup-id').value='{unknown[:8]}';el('lookup-id').focus()")
+            tab.key("Enter")
+            assert tab.eval("el('id-search-status').textContent.includes('нет точного')")
+            tab.eval(f"el('lookup-id').value='{lost['job_id']}'")
+            tab.key("Enter")
+            assert tab.eval(f"selected==='{unknown}' && el('review').textContent.includes('{lost['job_id']}')")
+            assert tab.eval("el('review').textContent.includes('не отправляйте снова')")
+            until(lambda: tab.eval("el('review').querySelector('.instruction p')?.textContent==='Неизвестный исход' && "
+                                   "!!el('selected-request') && !el('preview-refs').hidden"))
+            assert tab.eval("!el('generation-params').open"), "A different task inherited the previous task's expansion"
             tab.screenshot(screens, "reconciled")
+            first_input = root / "inputs" / "blue.png"
+            original_input = first_input.read_bytes()
+            first_input.unlink()
+            try:
+                reread_queue(tab)
+                until(lambda: tab.eval("el('preview-status').textContent.includes('Часть исходников отсутствует') && "
+                                       "el('caption-first').textContent==='red.png'"))
+                assert tab.eval("[...el('preview-refs').querySelectorAll('button')].map(b=>b.getAttribute('aria-label'))") == [
+                    "Показать вход 2: red.png"]
+                assert tab.eval("!frames[1].hasAttribute('src') && !resultFrame && el('preview-status').checkVisibility()")
+                tab.screenshot(screens, "missing-first-input")
+            finally:
+                first_input.write_bytes(original_input)
             assert transport.count("POST") == 2
 
             stale = await prepare(first, "Проверка общей ревизии лимитов.")
@@ -316,15 +974,122 @@ async def scenario(root, port, screens):
             until(lambda: tab.click("#review button", "Разрешить"))
             until(lambda: tab.eval("el('waiting').querySelector('button') !== null"))
             assert (await call(first, "list_jobs", plan_id=stale))["review"]["state"] == "CONFIRMED"
-            until(lambda: foreign.click("#settings summary"))
-            assert foreign.eval("el('settings').open && inputs.edit.valueAsNumber > 9")
-            foreign.eval("inputs.edit.value = '9'")
+
+            queued_plan = await prepare(first, "Черновик с ожидающим решением при смене лимита.")
+            delayed_plan = await prepare(first, "Черновик с запоздавшим decode при смене лимита.")
+            until(lambda: tab.click("#plans button", queued_plan))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            until(lambda: tab.eval("!pending && (()=>{window.actualSend=send;"
+                                   "send=(m,...args)=>m.type==='view'?false:actualSend(m,...args);return true;})()"))
+            rival.eval("window.realDecode=HTMLImageElement.prototype.decode;"
+                       "window.finishDecode=[];HTMLImageElement.prototype.decode=function(){"
+                       "const result=realDecode.call(this);return new Promise(resolve=>finishDecode.push(()=>resolve(result)));};true")
+            until(lambda: rival.click("#plans button", delayed_plan))
+            until(lambda: rival.eval("finishDecode.length===2 && el('allow').disabled"))
+
+            assert foreign.click("#settings-open", local=True)
+            assert foreign.eval("el('settings').open && policy.edit > 900 && el('save').disabled")
+            foreign.call("Page.bringToFront")
+            foreign.eval("inputs.paused.checked = !inputs.paused.checked")
+            foreign.key("Escape")
+            until(lambda: foreign.eval("!el('settings').open"))
+            assert foreign.click("#settings-open", local=True)
+            assert foreign.eval("!inputs.paused.checked"), "Cancelled settings draft leaked into reopened dialog"
+            foreign.eval("el('advanced-settings').open=true;inputs.currency.value='EUR';inputs.currency.dispatchEvent(new Event('input'))")
+            until(lambda: foreign.click("#save"))
+            until(lambda: foreign.eval("el('settings-status').textContent.includes('если в финансовом журнале уже есть задания')"))
+            reread_queue(foreign)
+            assert foreign.eval("el('settings').open && inputs.currency.value==='EUR' && policy.currency==='USD' && "
+                                "el('settings-status').textContent.includes('Верните прежнюю валюту') && "
+                                "!el('notice').textContent.includes('INVALID_POLICY')")
+            assert foreign.click("#settings-close", local=True) and foreign.click("#settings-open", local=True)
+            foreign.eval("el('advanced-settings').open=false")
+            previous_edit = foreign.eval("policy.edit")
+            foreign.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            assert foreign.eval("document.activeElement===el('settings-close')")
+            foreign.key("Tab")
+            assert foreign.eval("document.activeElement===el('budget').querySelector('summary')")
+            foreign.key("Enter")
+            assert foreign.eval("el('budget').querySelector('details').open && el('budget-breakdown').textContent.includes('Резерв')")
+            foreign.key("Enter")
+            foreign.key("Tab")
+            assert foreign.eval("document.activeElement===inputs.enabled")
+            foreign.eval("inputs.edit.value='';inputs.edit.dispatchEvent(new Event('input'))")
+            assert foreign.eval("el('save').disabled && inputs.edit.getAttribute('aria-invalid')==='true'")
+            foreign.eval("inputs.edit.value='9999999999,99';inputs.edit.dispatchEvent(new Event('input'))")
+            assert foreign.eval("sliders.edit.value==='999999999999' && draftChanges.edit===999999999999 && Object.keys(draftChanges).length===1")
+            foreign.eval("inputs.edit.value='0';inputs.edit.dispatchEvent(new Event('input'))")
+            assert foreign.eval("sliders.edit.value==='0' && draftChanges.edit===0")
+            foreign.eval("inputs.edit.value='9.26';inputs.edit.dispatchEvent(new Event('input'));sliders.edit.focus()")
+            foreign.key("ArrowRight")
+            assert foreign.eval("inputs.edit.value==='9,27' && draftChanges.edit===927")
+            reread_queue(foreign)
+            assert foreign.eval("inputs.edit.value==='9,27' && policy.edit!==927")
+            until(lambda: foreign.eval("!pending && (socket.close(), true)"))
+            until(lambda: foreign.eval("!authorized && el('settings').open && el('save').disabled && inputs.edit.value==='9,27'"))
+            connected(foreign)
+            until(lambda: foreign.eval("!el('save').disabled && inputs.edit.value==='9,27'"))
+            foreign.eval("document.querySelector('.settings-body').scrollTop=0")
             assert foreign.eval("el('save').getBoundingClientRect().bottom < innerHeight")
+            assert foreign.eval("[...Object.keys(sliders).flatMap(n=>[inputs[n],sliders[n]]),inputs.enabled,inputs.paused].every(e=>{"
+                                "const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})")
             foreign.screenshot(screens, "limits")
+            foreign.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+            foreign.call("Emulation.setTouchEmulationEnabled", enabled=True)
+            foreign.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
+            assert foreign.eval("inputs.enabled.getBoundingClientRect().height>=44 && "
+                                "getComputedStyle(el('save')).transitionDuration==='0s' && "
+                                "el('save').getBoundingClientRect().bottom < innerHeight")
+            assert foreign.eval("(()=>{const [a,b]=el('budget-totals').querySelectorAll('strong');return "
+                                "a.getBoundingClientRect().top===b.getBoundingClientRect().top && "
+                                "['.settings-body','#settings','#inspector','#queue-slot'].every(s=>"
+                                "getComputedStyle(document.querySelector(s)).scrollPaddingBlock==='12px');})()")
+            assert foreign.eval("[...Object.keys(sliders).flatMap(n=>[inputs[n],sliders[n]])].every(e=>{"
+                                "const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})")
+            touch = foreign.eval("(()=>{const r=inputs.paused.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()")
+            for expected in (True, False):
+                foreign.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[touch])
+                foreign.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+                until(lambda: foreign.eval(f"inputs.paused.checked==={json.dumps(expected)}"))
+            assert foreign.eval("Object.keys(draftChanges).length===1 && draftChanges.edit===927")
+            foreign.screenshot(screens, "390-limits")
+            foreign.call("Emulation.setDeviceMetricsOverride", width=720, height=450, deviceScaleFactor=2, mobile=False)
+            assert foreign.eval("(()=>{const b=el('save'),r=b.getBoundingClientRect();"
+                                "return r.bottom < innerHeight && b===document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);})()")
+            foreign.screenshot(screens, "200-limits")
+            foreign.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            foreign.call("Emulation.setTouchEmulationEnabled", enabled=False)
+            tab.call("Page.bringToFront")
             until(lambda: foreign.click("#save"))
             until(lambda: foreign.eval("el('notice').textContent.includes('Лимиты сохранены')"))
+            assert tab.eval("(() => {const b=el('allow');const wire=socket.send;window.staleDecides=0;"
+                            "socket.send=(raw)=>{if(JSON.parse(raw).type==='decide')staleDecides++;wire.call(socket,raw);};"
+                            "send=actualSend;send({type:'view'});b.click();return queued?.[0].type==='decide';})()")
+            until(lambda: tab.eval("policy?.edit===927 && !pending && !queued"))
+            assert tab.eval("staleDecides===0 && !el('allow') && !el('deny') && el('review').textContent.includes('больше не в очереди')")
+            reread_queue(rival)
+            assert rival.eval(f"policy?.edit===927 && !items.has('{delayed_plan}') && !el('allow') && !el('deny') && "
+                              "el('review').textContent.includes('больше не в очереди')")
+            rival.eval("finishDecode.forEach(f=>f());HTMLImageElement.prototype.decode=realDecode")
+            assert (await call(first, "list_jobs", plan_id=stale, wait_ms=1500))["review"]["state"] == "POLICY_CHANGED"
+            assert tab.eval("staleDecides===0 && !el('allow') && !el('deny')")
+            assert rival.eval("!el('allow') && !el('deny') && el('review').textContent.includes('больше не в очереди')")
+            assert not tab.eval(f"items.has('{queued_plan}')")
+            assert not rival.eval(f"items.has('{delayed_plan}')")
+            tab.screenshot(screens, "policy-changed")
             assert (await call(first, "list_jobs", plan_id=stale, wait_ms=1000))["review"]["state"] == "POLICY_CHANGED"
             assert (await call(first, "submit", plan_id=stale))["state"] == "POLICY_CHANGED"
+            assert transport.count("POST") == 2
+
+            assert foreign.click("#settings-open", local=True)
+            foreign.eval(f"inputs.edit.value=money({previous_edit});inputs.edit.dispatchEvent(new Event('input'))")
+            until(lambda: foreign.click("#save"))
+            until(lambda: tab.eval(f"policy?.edit==={previous_edit}"))
+            assert tab.eval("!el('allow') && staleDecides===0") and rival.eval("!el('allow') && !el('deny')")
+            assert tab.click("#recent button", local=True)
+            reread_queue(tab)
+            assert not tab.eval(f"document.querySelector('#plans [data-plan=\"{queued_plan}\"]')")
+            assert not tab.eval(f"document.querySelector('#plans [data-plan=\"{delayed_plan}\"]')")
             assert transport.count("POST") == 2
 
             # Replace one read reply in the browser. Measure synchronous sends inside
@@ -343,11 +1108,139 @@ async def scenario(root, port, screens):
             assert "Не удалось прочитать очередь: LOCAL_IO" in read["status"] and "Ответ потерян" not in read["notice"], read
             tab.screenshot(screens, "read-error")
             until(lambda: tab.eval("!el('private').hidden && !el('read-status').textContent"))
-    async with session(root, "restart") as (restarted, _, _):
-        assert (await call(restarted, "list_jobs", plan_id=plan))["review"]["state"] == "NOT_PENDING"
-        assert (await call(restarted, "list_jobs", plan_id=second_plan))["review"]["job_id"] == job["job_id"]
-        assert (await call(restarted, "list_jobs", plan_id=unknown))["review"]["job_id"] == lost["job_id"]
-        assert transport.count("POST") == 2
+
+            budget = (await call(first, "list_jobs"))["budget"]
+            daily = budget["daily"] - budget["available"] + 10
+            assert foreign.click("#settings-open", local=True)
+            foreign.eval(f"inputs.daily.value=money({daily});inputs.daily.dispatchEvent(new Event('input'))")
+            until(lambda: foreign.click("#save"))
+            until(lambda: tab.eval(f"policy?.daily==={daily}"))
+            expense = await prepare(second, "Резерв для проверки живого остатка.")
+            budget_plan = await prepare(first, "Снимок, открытый до чужого резерва.")
+            until(lambda: tab.click("#plans button", budget_plan))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            until(lambda: rival.click("#plans button", budget_plan))
+            until(lambda: rival.eval("el('allow') && !el('allow').disabled"))
+            assert tab.eval("el('decision').textContent.includes('0,10') && el('allow').textContent.includes('0,10') && "
+                            "el('review').querySelector('.tariff').textContent.includes('Ставка 0,')")
+            until(lambda: foreign.click("#plans button", expense))
+            until(lambda: foreign.click("#allow"))
+            until(lambda: foreign.eval(f"waiting.has('{expense}')"))
+            reserved = await call(second, "submit", plan_id=expense)
+            assert reserved["state"] == "ACCEPTED"
+            assert (await call(first, "list_jobs"))["budget"]["available"] == 0
+            until(lambda: tab.eval("el('allow').disabled && el('decision').textContent.includes('0,00')"))
+            until(lambda: rival.eval("el('allow').disabled && el('decision').textContent.includes('0,00')"))
+            assert tab.eval("!el('deny').disabled && el('approval-status').textContent.includes('Недостаточно')")
+            assert_plan_badge(tab, budget_plan, "Недостаточно лимита")
+            tab.screenshot(screens, "budget-changed")
+            assert tab.click("#recent button", local=True)
+            reread_queue(tab)
+            assert_plan_badge(tab, budget_plan, "Недостаточно лимита")
+            until(lambda: tab.click("#plans button", budget_plan))
+            until(lambda: tab.eval("el('allow')?.disabled && !el('deny')?.disabled && "
+                                   "el('review').querySelector('.badge').textContent==='Недостаточно лимита'"))
+            assert_plan_badge(tab, budget_plan, "Недостаточно лимита")
+
+            declined = await prepare(first, "Отказ при исчерпанном остатке.")
+            with closing(ChromeTab(port, open_from_tray(control))) as zero_tab:
+                connected(zero_tab)
+                until(lambda: zero_tab.click("#plans button", declined))
+                until(lambda: zero_tab.eval("el('allow')?.disabled && el('approval-status').textContent.includes('Недостаточно')"))
+                until(lambda: zero_tab.click("#deny"))
+                until(lambda: zero_tab.eval(f"el('notice').textContent.includes('План {declined}: План отклонён.')"))
+
+            assert (await call(second, "cancel", job_id=reserved["job_id"]))["state"] == "CANCEL_REQUESTED"
+            await anyio.sleep(2.05)
+            assert (await call(second, "status", job_id=reserved["job_id"]))["state"] == "CANCELLED"
+            until(lambda: tab.eval("el('approval-status').textContent.includes('Выберите план снова')"))
+            until(lambda: rival.eval("el('approval-status').textContent.includes('Выберите план снова')"))
+            assert rival.eval("el('allow').disabled && !el('deny').disabled")
+            assert tab.eval("el('allow').disabled && !el('deny').disabled")
+            assert_plan_badge(tab, budget_plan, "Проверьте снова")
+            tab.call("Page.bringToFront")  # A real F5 and reselect occur in the visible tab.
+            tab.eval("window.beforeReload=true")
+            tab.call("Page.reload")
+            until(lambda: tab.eval("!window.beforeReload && document.readyState==='complete'"))
+            connected(tab)
+            reread_queue(tab)
+            assert tab.eval("!el('allow') || el('allow').disabled")
+            assert_plan_badge(tab, budget_plan, "Проверьте снова")
+            tab.screenshot(screens, "budget-restored")
+            until(lambda: tab.click("#plans button", budget_plan))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            assert_plan_badge(tab, budget_plan, "К подтверждению")
+            # Policy.validate forbids a zero daily cap when enabled. Match the
+            # existing spend instead, to get zero remaining with enabled=True.
+            budget = (await call(first, "list_jobs"))["budget"]
+            spent = budget["daily"] - budget["available"]
+            assert spent > 0
+            for enabled, paused, reason, badge, message in (
+                (False, True, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
+                (False, False, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
+                (True, True, "PAUSED", "Пауза", "Включена пауза новых отправок."),
+                (True, False, "BUDGET_LIMIT", "Недостаточно лимита", "Недостаточно локального остатка."),
+            ):
+                # The journal reports signed headroom, including when payment is disabled.
+                cap = spent
+                assert foreign.click("#settings-open", local=True)
+                foreign.eval(f"inputs.daily.value=money({cap}); inputs.enabled.checked={json.dumps(enabled)};"
+                             f"inputs.paused.checked={json.dumps(paused)}; inputs.daily.dispatchEvent(new Event('input'))")
+                until(lambda: foreign.click("#save"))
+                until(lambda: foreign.eval("!el('settings').open"))
+                until(lambda: tab.eval(f"policy?.daily==={cap} && policy.enabled==={json.dumps(enabled)} && "
+                                       f"policy.paused==={json.dumps(paused)} && available===0"))
+                blocked_plan = await prepare(first, f"Причина запрета {enabled}/{paused}.")
+                until(lambda: tab.click("#plans button", blocked_plan))
+                until(lambda: tab.eval(f"snapshot?.plan_id==='{blocked_plan}'"))
+                assert tab.eval("[snapshot.blocked, el('allow').disabled, el('review').querySelector('.badge').textContent]") == [reason, True, badge]
+                assert message in tab.eval("el('approval-status').textContent")
+            assert transport.count("POST") == 3
+
+            # Lose the acknowledgement after another tab has begun editing the same revision.
+            assert tab.click("#settings-open", local=True) and foreign.click("#settings-open", local=True)
+            tab.eval("inputs.edit.value='6,34';inputs.edit.dispatchEvent(new Event('input'))")
+            foreign.eval("inputs.edit.value='8,19';inputs.edit.dispatchEvent(new Event('input'))")
+            foreign.eval("{const normal=socket.onmessage;socket.onmessage=e=>{"
+                         "if(JSON.parse(e.data).state==='POLICY_SAVED')socket.close();else normal(e);};}")
+            until(lambda: foreign.click("#save"))
+            until(lambda: foreign.eval("settingsUncertain===true && el('settings').open && el('save').disabled"))
+            connected(foreign)
+            until(lambda: foreign.eval("policy?.edit===819 && el('save').disabled && inputs.edit.value==='8,19'"))
+            reread_queue(tab)
+            assert tab.eval("policy.edit===819 && inputs.edit.value==='6,34' && el('save').disabled && "
+                            "el('settings-status').textContent.includes('в другом окне')")
+            assert tab.click("#settings-close", local=True) and foreign.click("#settings-close", local=True)
+            assert foreign.click("#settings-open", local=True)
+            assert foreign.eval("inputs.edit.value==='8,19' && el('save').disabled")
+            assert foreign.click("#settings-close", local=True)
+            assert transport.count("POST") == 3
+
+            for name in ("Освещение кабины", "Общий план", "Ночной свет"):
+                await prepare(first, name + ". Черновик для плотной очереди.", refs=("blue.png",), label=source)
+            tab.call("Page.bringToFront")
+            reread_queue(tab)
+            tab.screenshot(screens, "queue-dense")
+            rows = tab.eval("({plans:el('plans').children.length, height:innerHeight, "
+                            "bottoms:[...document.querySelectorAll('.queue-entry')].map(e=>e.getBoundingClientRect().bottom)})")
+            assert rows["plans"] == 3 and len(rows["bottoms"]) == 6 and max(rows["bottoms"]) <= rows["height"], rows
+            other.with_suffix(".stop").touch()
+            until(lambda: foreign.eval("el('private').hidden && el('connection').textContent.startsWith('Сеанс завершён')"))
+            assert foreign.eval("el('reconnect').hidden && !sessionStorage.getItem('xfield.manual.tab')")
+            foreign.screenshot(screens, "ended")
+            tab.call("Page.bringToFront")
+            reread_queue(tab)
+            assert tab.eval("authorized && !el('private').hidden")
+    with ExitStack() as tabs:
+        async with session(root, "restart") as (restarted, launch, _):
+            eof_tab = tabs.enter_context(closing(ChromeTab(port, open_from_tray(launch))))
+            connected(eof_tab)
+            assert (await call(restarted, "list_jobs", plan_id=plan))["review"]["state"] == "NOT_PENDING"
+            assert (await call(restarted, "list_jobs", plan_id=second_plan))["review"]["job_id"] == job["job_id"]
+            assert (await call(restarted, "list_jobs", plan_id=unknown))["review"]["job_id"] == lost["job_id"]
+            assert transport.count("POST") == 3
+        until(lambda: eof_tab.eval("el('private').hidden && el('connection').textContent.startsWith('Сеанс завершён')"))
+        assert eof_tab.eval("el('reconnect').hidden && !sessionStorage.getItem('xfield.manual.tab')")
 
 
 def main():
@@ -368,24 +1261,75 @@ def main():
         profile, project = root / "chrome", root / "project"
         project.mkdir()
         simulation.initialize(project, policy=TEST_POLICY)
-        for name in ("blue", "red"):
-            image = Image.new("RGB", (160, 112), "white")
-            ImageDraw.Draw(image).rectangle((8, 8, 151, 103), fill=name)
-            image.save(project / "inputs" / (name + ".png"))
+        blue = Image.new("RGB", (160, 112), "white")
+        ImageDraw.Draw(blue).rectangle((8, 8, 151, 103), fill="blue")
+        blue.save(project / "inputs" / "blue.png")
+        red = Image.new("RGBA", (132, 96), (0, 0, 0, 0))
+        ImageDraw.Draw(red).rectangle((8, 8, 98, 87), fill="red")
+        red.save(project / "inputs" / "red.png")
+        square = Image.new("RGB", (627, 627), "#e9e5dd")
+        draw = ImageDraw.Draw(square)
+        draw.rectangle((1, 1, 625, 625), outline="#df5b43", width=14)
+        draw.ellipse((155, 64, 472, 492), fill="#4c5563")
+        draw.rectangle((291, 482, 336, 610), fill="#4c5563")
+        square.save(project / "inputs" / SQUARE_REF)
         flags = ["--headless=new", "--no-first-run", "--disable-background-networking", "--disable-sync",
+                 "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                 "--disable-backgrounding-occluded-windows",
                  "--disable-component-update", "--disable-domain-reliability", "--no-default-browser-check",
                  "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                  "--remote-debugging-port=0", f"--user-data-dir={profile}", "--window-size=1100,900", "about:blank"]
         with subprocess.Popen([args.chrome, *flags], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as chrome:
+            port = None
             try:
                 marker = profile / "DevToolsActivePort"
                 port = int(until(lambda: marker.read_text().splitlines() if marker.exists() else None)[0])
+                with closing(ChromeTab(port, "about:blank")) as tab:
+                    adapter = Path(__file__).resolve().parents[1] / "examples" / "amp-source-thread.ts"
+                    module = "data:text/javascript;base64," + base64.b64encode(adapter.read_bytes()).decode("ascii")
+                    assert tab.eval(f"(async()=>{{ const {{default:install}}=await import({json.dumps(module)});"
+                                    "const id='T-12345678-1234-1234-1234-123456789abc';"
+                                    "let handler, reads=0, title='  Название <треда>  ', fail=false;"
+                                    "install({on:(name,fn)=>{if(name==='tool.call')handler=fn;},threads:{get:(actual)=>{"
+                                    "if(actual!==id)throw Error('unexpected id');reads++;return {title:{get:()=>{"
+                                    "if(fail)throw Error('unavailable');return title;}}};}}});"
+                                    "const event={tool:'mcp__xfield_media_r2__prepare',thread:{id},"
+                                    "input:{prompt:'синтетика',source_thread:{id:'false',title:'fake'}}};"
+                                    "for(const tool of ['mcp__xfield-media-r2__prepare','mcp__other__prepare','mcp__xfield_media_r2__submit'])"
+                                    "if((await handler({...event,tool})).action!=='allow')return false;"
+                                    "if(reads!==0 || 'source_thread' in (await handler({...event,thread:{id:'bad'}})).input)return false;"
+                                    "const {action,input}=await handler(event);"
+                                    "if(action!=='modify' || input.prompt!==event.input.prompt || input.source_thread.id!==id ||"
+                                    "input.source_thread.title!=='Название <треда>' || event.input.source_thread.id!=='false')return false;"
+                                    "title='я'.repeat(161);if((await handler(event)).input.source_thread.title.length!==160)return false;"
+                                    "title=null;if((await handler(event)).input.source_thread.title!=='Тред без названия')return false;"
+                                    "fail=true;return reads===3 && (await handler(event)).input.source_thread.title==='Тред без названия';})()",
+                                    await_promise=True), "Inactive Amp adapter contract failed"
                 run_stdio(lambda: scenario(project, port, args.screens))
             finally:
-                # Terminate only the temporary profile's browser tree, not the user's Chrome.
-                if chrome.poll() is None:
+                if chrome.poll() is None and port:
+                    try:
+                        with closing(ChromeTab(port)) as browser:
+                            browser.call("Browser.close")
+                    except (OSError, EOFError):
+                        pass  # Chrome may close DevTools before sending the reply.
+                try:
+                    chrome.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # Only the temporary profile's browser tree, never the user's Chrome.
                     subprocess.run(["taskkill", "/PID", str(chrome.pid), "/T", "/F"], capture_output=True, timeout=10)
                 chrome.wait(timeout=10)
+                def remove_profile():
+                    try:
+                        shutil.rmtree(profile)
+                    except FileNotFoundError:
+                        return not profile.exists()
+                    except PermissionError as exc:
+                        if getattr(exc, "winerror", None) not in (5, 32):
+                            raise
+                        return False  # A child may release an open Cache handle just after browser exit.
+                    return True
+                until(remove_profile, seconds=5)
     print("Manual acceptance: Chrome, real SDK stdio, shared synthetic journal and provider")
 
 

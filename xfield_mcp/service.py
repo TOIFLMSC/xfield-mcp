@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from threading import Condition, RLock
+from unicodedata import category
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -20,8 +21,8 @@ PLAN_TTL = 300
 PLAN_BYTES = 256 * 1024**2
 
 
-def _arguments(**properties):
-    return dict(type="object", properties=properties, required=list(properties), additionalProperties=False)
+def _arguments(*, optional=(), **properties):
+    return dict(type="object", properties=properties, required=[key for key in properties if key not in optional], additionalProperties=False)
 
 
 ID = dict(type="string", pattern=r"^[a-f0-9]{32}$", minLength=32, maxLength=32)
@@ -30,11 +31,14 @@ MAX_REVIEW_WAIT_MS = 15_000
 TOOLS = {
     "list_models": ("Просмотреть локальный снимок каталога XField.", _arguments(kind=dict(enum=["image", "video"]))),
     "describe_model": ("Показать проверенную схему и сведения о тарифе.", _arguments(model_id=MODEL)),
-    "prepare": ("Подготовить одноразовый план без передачи референсов.", _arguments(
+    "prepare": ("Подготовить одноразовый план без передачи референсов.", _arguments(optional=("source_thread",),
         operation=dict(enum=["image.generate", "image.edit", "video.generate"]), model_id=MODEL,
         prompt=dict(type="string", minLength=1, maxLength=4000), parameters=dict(type="object", maxProperties=32),
         references=dict(type="array", maxItems=9, items=dict(type="string", minLength=1, maxLength=512)),
-        ceiling=dict(type="string", maxLength=21), currency=dict(type="string", pattern=r"^[A-Z]{3}$", maxLength=3))),
+        ceiling=dict(type="string", maxLength=21), currency=dict(type="string", pattern=r"^[A-Z]{3}$", maxLength=3),
+        source_thread=_arguments(id=dict(type="string", minLength=38, maxLength=38,
+                                         pattern=r"^T-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"),
+                                 title=dict(type="string", minLength=1, maxLength=160)))),
     "submit": ("Отправить ранее подтверждённый план не более одного раза.", _arguments(plan_id=ID)),
     "status": ("Проверить состояние известного задания.", _arguments(job_id=ID)),
     "list_jobs": ("Локальная очередь. Для плана исходной сессии можно один раз ограниченно ждать ручного решения (wait_ms до 15000). CONFIRMED разрешает явный submit; тайм-аут не разрешает отправку.",
@@ -92,6 +96,7 @@ class Plan:
     price: dict
     request_sha256: str
     fingerprint: str = ""
+    source_thread: dict | None = None
 
     def stamp(self, context, body_hash=None):
         return digest(canonical([self.plan_id, context, self.model_id, self.operation, self.kind,
@@ -133,8 +138,11 @@ class Service:
 
     def review_plans(self):
         with self.lock:
-            return tuple(plan for plan in self.plans.values()
-                         if self.now() < plan.expires_at and plan.plan_id not in self.grants)
+            candidates = {pid: plan for pid, plan in self.plans.items() if pid not in self.grants}
+            if not candidates:
+                return ()
+            _, states = self.journal.plan_states(candidates, self.grants)
+            return tuple(plan for pid, plan in candidates.items() if states[pid] == "CONSENT_REQUIRED")
 
     def owner_decision(self, plan_id, fingerprint, approved):
         with self.lock:
@@ -153,9 +161,7 @@ class Service:
             if plan_id in self.grants:
                 raise Fault("ALREADY_DECIDED", "Решение уже принято. Для отзыва есть отдельное действие.")
             if not approved:
-                state, _ = self.journal.review_state(plan_id, plan, False)
-                if state != "CONSENT_REQUIRED":
-                    raise Fault(state)
+                self.journal.check_refusal(plan)
                 self.plans.pop(plan_id)
                 self.review_changed.notify_all()
                 return
@@ -242,7 +248,12 @@ class Service:
             self.retired.pop(next(iter(self.retired)))
         return policy
 
-    def prepare(self, model_id, operation, prompt, parameters, references, ceiling, currency):
+    def prepare(self, model_id, operation, prompt, parameters, references, ceiling, currency, source_thread=None):
+        if source_thread is not None:
+            label = source_thread["title"].strip()
+            if not label or any(category(char)[0] == "C" or category(char) in {"Zl", "Zp"} for char in source_thread["title"]):
+                raise Fault("INVALID_INPUT", "Название треда должно быть одной строкой без управляющих символов.")
+            source_thread = {"id": source_thread["id"], "title": label}
         with self.catalog_lock:
             with self.lock:
                 if self.closed:
@@ -274,7 +285,7 @@ class Service:
                 plan = Plan(uuid4().hex, model_id, operation, prompt, deepcopy(parameters), tuple(references), ceiling,
                             currency, min(now + PLAN_TTL, tariff_expiry), snap, settings, amount, map_hash, schema_hash,
                             kind, op_key, generation, policy.revision, slots, mapping.slots, connection_rev,
-                            self._price_details(mapping, settings), body_hash)
+                            self._price_details(mapping, settings), body_hash, source_thread=source_thread)
                 plan = replace(plan, fingerprint=plan.stamp(self.journal.context, body_hash))
                 self.plans[plan.plan_id] = plan
             return ok("PREPARED", plan_id=plan.plan_id, fingerprint=plan.fingerprint, request_sha256=body_hash,
@@ -522,9 +533,16 @@ class Service:
             raise Fault("RECOVERY_UNVERIFIED", "Сверка не подтвердила ID. Бронь сохранена.")
 
     def cancel(self, job_id):
-        job, proceed = self.journal.request_cancel(job_id)
+        job, proceed = self.journal.request_cancel(job_id, claim=False)
         if proceed:
             disposition, status, delay = "unknown", None, 0
+            claimed = False
+
+            def before_send():
+                nonlocal claimed
+                # No durable attempt until credentials and transport preflight have passed.
+                _, claimed = self.journal.request_cancel(job_id, claim=True)
+                return claimed
 
             def on_retry_after(value):
                 nonlocal delay
@@ -533,15 +551,20 @@ class Service:
 
             try:
                 reply = self.adapter.job(job["model"], job["request_id"], "cancel",
-                                         on_retry_after=on_retry_after)
-                status = reply.status
-                if status in (200, 202, 204) and (reply.data is None or isinstance(reply.data, dict) and self._matches(job, reply.data)):
-                    disposition = "accepted"
-                elif 400 <= status <= 499 and status not in (408, 429):
-                    disposition = "denied"
-            except (OSError, sqlite3.Error, Fault, ValueError):
-                pass  # Only status establishes whether the job was cancelled.
-            job = self.journal.record_cancel(job_id, disposition, status, delay)
+                                         before_send=before_send, on_retry_after=on_retry_after)
+                if reply is not None:
+                    status = reply.status
+                    if status in (200, 202, 204) and (reply.data is None or isinstance(reply.data, dict) and self._matches(job, reply.data)):
+                        disposition = "accepted"
+                    elif 400 <= status <= 499 and status not in (408, 429):
+                        disposition = "denied"
+            except (OSError, sqlite3.Error, Fault, ValueError) as exc:
+                if not claimed:
+                    fault = exc if isinstance(exc, Fault) else Fault("NOT_SENT", *GUIDANCE["NOT_SENT"])
+                    return fault.result(job_id=job_id, request_id=job["request_id"])
+                # After the claim only status establishes whether the job was cancelled.
+            job = (self.journal.record_cancel(job_id, disposition, status, delay)
+                   if claimed else self.journal.get(job_id))
         return self._job(job, cancelling=True)
 
     def fetch(self, job_id):
@@ -553,26 +576,39 @@ class Service:
         with self.journal.attempt_lease() as attempt:
             job, code = self.journal.reserve_fetch(job_id, attempt)
             if code:
+                if code == "RETRY_LATER" and (prior := self._cached_result(job)) is not None:
+                    return ok("FETCHED", job_id=job_id, request_id=job["request_id"], result=prior)
                 return self._job(job, code, fetching=True)
             result = None
             retry_after = None
+            fault = None
             try:
-                result, retry_after = self._fetch_result(job)
+                result, retry_after = self._fetch_result(
+                    job, lambda value: self.journal.defer_fetch(job_id, attempt, value))
             except (OSError, sqlite3.Error):
                 retry_after = 0
             except Fault as exc:
-                if exc.code in GUIDANCE:
-                    return self._job(job, exc.code, fetching=True)
-                return exc.result(job_id=job_id, request_id=job["request_id"])
+                fault = exc
             finally:
                 job, code = self.journal.finish_fetch(job_id, attempt, result, retry_after)
+        if fault:
+            if fault.code in GUIDANCE:
+                response = self._job(job, fault.code, fetching=True)
+            else:
+                response = fault.result(job_id=job_id, request_id=job["request_id"])
+            if job["fetch_after"] > self.now():
+                response["retry_at"] = job["fetch_after"]
+            return response
         if code:
             return self._job(job, code, fetching=True)
         return ok("FETCHED", job_id=job_id, request_id=job["request_id"], result=result)
 
-    def _fetch_result(self, job):
+    def _cached_result(self, job):
         prior = json.loads(job["result"]) if job["result"] else None
-        if checked_result(self.root / "outputs", prior):
+        return prior if checked_result(self.root / "outputs", prior) else None
+
+    def _fetch_result(self, job, on_retry_after):
+        if (prior := self._cached_result(job)) is not None:
             return prior, None
 
         def within_cycle():
@@ -581,7 +617,8 @@ class Service:
 
         for attempt in range(2):
             try:
-                reply = self.adapter.job(job["model"], job["request_id"], "fetch", before_send=within_cycle)
+                reply = self.adapter.job(job["model"], job["request_id"], "fetch", before_send=within_cycle,
+                                         on_retry_after=on_retry_after)
             except ValueError:
                 raise Fault("INVALID_RESULT", "XField вернул некорректный JSON результата.",
                             "Сверьте сохранённые ID и повторите fetch по тому же job_id.") from None
@@ -606,11 +643,17 @@ class Service:
             if not within_cycle():
                 raise Fault("WAIT_TIMEOUT")
             deadline = time.monotonic() + 120
-            download = self.adapter.download(item.get("url"), timeout=120, before_send=within_cycle)
+            download = self.adapter.download(item.get("url"), timeout=120, before_send=within_cycle,
+                                             on_retry_after=on_retry_after)
             if download is None:
                 raise Fault("WAIT_TIMEOUT")
             try:
                 if download.status in (401, 403, 410) and attempt == 0:
+                    if download.retry_after:
+                        return None, download.retry_after
+                    # An expired signed URL permits a refresh, not an override of the API cooldown.
+                    if self.now() < self.journal.get(job["job_id"])["fetch_after"]:
+                        return None, 0
                     continue
                 if download.status == 429 or 500 <= download.status <= 599:
                     return None, download.retry_after or 0

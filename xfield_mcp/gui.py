@@ -83,20 +83,20 @@ class Review(tk.Toplevel):
         controls = ttk.Frame(panel)
         controls.grid(sticky="ew")
         self.refuse = ttk.Button(controls, text="Отказать", default="active", command=lambda: self.finish(False))
-        self.refuse.pack(side="right")
         self.approve = ttk.Button(controls, text="Подтвердить один раз", command=lambda: self.finish(True))
-        self.approve.pack(side="right", padx=(0, 8))
+        self.close = ttk.Button(controls, text="Закрыть", command=self.destroy)
         self.valid = valid
+        self.budget_recheck = False
         self.protocol("WM_DELETE_WINDOW", lambda: self.finish(False))
         self.bind("<Escape>", lambda _e: self.finish(False))
         self.bind("<Return>", lambda _e: "break")
         self.bind("<KP_Enter>", lambda _e: "break")
         self.grab_set()
-        self.refuse.focus_set()
         self.update_limits(policy, budget)
+        (self.refuse if self.refuse.winfo_manager() else self.close).focus_set()
         self.tick()
 
-    def update_limits(self, policy, budget):
+    def update_limits(self, policy, budget, *, pending=True):
         message = ""
         self.remainder.configure(text="Локальный остаток: " +
                                  (f"{money(budget['available'])} {budget['currency']}" if budget else "недоступен"))
@@ -104,17 +104,41 @@ class Review(tk.Toplevel):
             message = "Не удалось сверить текущие ограничения."
         elif policy.revision != self.plan.policy_revision:
             message = "Настройки изменились. Подготовьте новый план."
+        elif not pending:
+            message = "План больше не ожидает решения. Проверьте очередь."
         else:
             try:
                 amount = money_units(self.plan.amount)
                 policy.check(self.plan.operation, amount, self.plan.currency)
                 if budget["available"] < amount:
+                    self.budget_recheck = True
                     message = "Дневного остатка недостаточно для этого плана."
+                elif self.budget_recheck:
+                    message = "Остаток восстановился. Откройте план заново для подтверждения."
             except Fault as exc:
                 message = exc.message
         self.blocker.configure(text="Согласие недоступно: " + message if message else " ")
         self.blocked = bool(message)
-        self.approve.state(["!disabled" if not self.blocked and self.valid and self.now() < self.plan.expires_at else "disabled"])
+        self.decision_current = pending and policy is not None and policy.revision == self.plan.policy_revision
+        self._update_actions()
+
+    def _update_actions(self):
+        current = self.decision_current and self.now() < self.plan.expires_at
+        self.refuse.state(["!disabled" if current else "disabled"])
+        self.approve.state(["!disabled" if current and not self.blocked and self.valid else "disabled"])
+        had_decisions = self.refuse.winfo_manager()
+        if current and not had_decisions:
+            self.refuse.pack(side="right")
+            self.approve.pack(side="right", padx=(0, 8))
+        elif not current and had_decisions:
+            self.refuse.pack_forget()
+            self.approve.pack_forget()
+        if (not current or self.budget_recheck) and not self.close.winfo_manager():
+            self.close.pack(side="right")
+        elif current and not self.budget_recheck:
+            self.close.pack_forget()
+        if not current and had_decisions:
+            self.close.focus_set()
 
     def _render(self, view, plan):
         body = json.loads(plan.snapshot.body)
@@ -147,15 +171,16 @@ class Review(tk.Toplevel):
         seconds = max(0, int(self.plan.expires_at - self.now()))
         self.countdown.configure(text=f"До {local_time(self.plan.expires_at)}  ·  осталось {seconds} с"
                                       if seconds else "Срок снимка истёк")
-        if not seconds:
-            self.approve.state(["disabled"])
+        self._update_actions()
         self.after(500, self.tick)
 
     def finish(self, approved):
-        if approved and (not self.valid or self.blocked or self.now() >= self.plan.expires_at):
+        current = self.decision_current and self.now() < self.plan.expires_at
+        if approved and (not current or not self.valid or self.blocked):
             return "break"
         self.destroy()
-        self.decide(approved)
+        if current:
+            self.decide(approved)
         return "break"
 
 
@@ -205,6 +230,8 @@ class OwnerWindow:
             self.spend_labels[key].grid(row=index, column=1, sticky="w")
         self.spend_day = ttk.Label(self.spending, wraplength=610)
         self.spend_day.grid(row=len(SPEND), columnspan=2, sticky="w", pady=12)
+        self.charge_by_id_button = ttk.Button(self.spending, text="Сверить по ID задания…", command=self.charge_by_id)
+        self.charge_by_id_button.grid(row=len(SPEND) + 1, columnspan=2, sticky="w")
         settings = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(settings, text="Настройки", underline=0)
         self._settings(settings)
@@ -355,7 +382,8 @@ class OwnerWindow:
         policy, budget, limit, rows, connection_state = result
         self.budget, self.latest_policy, self.rows = budget, policy, rows
         if self.dialog and self.dialog.winfo_exists():
-            self.dialog.update_limits(policy, budget)
+            plan = self.dialog.plan
+            self.dialog.update_limits(policy, budget, pending=rows.get(plan.plan_id) is plan)
         self.connection_state.configure(text=connection_state)
         if self.policy is None:
             self.load_policy(policy)
@@ -536,9 +564,23 @@ class OwnerWindow:
 
     def charge(self):
         row = self.selected()
-        if not isinstance(row, dict) or row["state"] != "COMPLETED":
+        if isinstance(row, dict) and row.get("state") == "COMPLETED":
+            self.enter_charge(row)
+
+    def charge_by_id(self):
+        identifier = simpledialog.askstring("Найти завершённое задание",
+                                            "Введите локальный ID из поля «Задание» в подробностях или job_id из MCP.\n"
+                                            "Это не XField ID. Поиск включает задания вне недавней истории.", parent=self.root)
+        if identifier and identifier.strip():
+            self.defer(lambda: self.app.journal.get(identifier.strip()), self.enter_charge)
+
+    def enter_charge(self, row):
+        if row["state"] != "COMPLETED":
+            self.notice.configure(text="Сверка доступна только для завершённого задания.")
             return
-        text = simpledialog.askstring("Сверка списания", f"Введите подтверждённую по квитанции сумму ({row['currency']}) для\n{row['request_id']}.", parent=self.root)
+        text = simpledialog.askstring("Сверка списания",
+                                      f"Задание: {row['job_id']}\nXField ID: {row['request_id']}\n"
+                                      f"Введите подтверждённую по квитанции сумму ({row['currency']}).", parent=self.root)
         if text is not None:
             self.defer(lambda: self.app.journal.record_charge(row["job_id"], money_units(text), row["currency"]),
                        lambda _: self.notice.configure(text="Подтверждённая сумма заменила оценку."))
