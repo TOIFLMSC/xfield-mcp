@@ -17,6 +17,8 @@ py -3.12 -m venv .venv
 
 The last command **prints** a local configuration with absolute paths. Copy just the `xfield` entry into the MCP server map in your client. Preserve any other servers. For clients using `amp.mcpServers`, put the entry under that key. Restart the connection and verify that eight tools appear. Keep the printed paths local.
 
+On a slow start, a client can fall back to `initialize` while its opening `server/discover` probe is still in flight. XField accepts either startup sequence on the same stdio connection. Once the client starts using tools, it cannot switch protocols. If the client shows no tools, check the tool list after reconnecting in simulation. Do not repeat a submission to test the connection.
+
 If script execution is restricted, enter the same values directly in a stdio client.
 
 | Field | Value |

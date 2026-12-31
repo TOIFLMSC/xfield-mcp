@@ -8,9 +8,13 @@ from pathlib import Path
 from threading import Event
 
 import anyio
+from anyio.abc import ObjectReceiveStream
 from mcp import types
 from mcp.server import Server
+from mcp.server.runner import _replay_from_opening_request, _serve_modern_stream
 from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
+from pydantic import ValidationError
 
 from . import simulation
 from .common import Fault
@@ -45,6 +49,7 @@ async def serve(invoke, stop=None, *, mode="simulate", on_input_end=None):
                                     content=[types.TextContent(type="text", text=json.dumps(reply, ensure_ascii=True))])
 
     server = Server("xfield-media-r2", version="2.0.0", on_list_tools=list_tools, on_call_tool=call_tool)
+    options = server.create_initialization_options()
 
     async def lines():
         try:
@@ -56,7 +61,61 @@ async def serve(invoke, stop=None, *, mode="simulate", on_input_end=None):
 
     stdin = lines() if stop is not None else None
     async with stdio_server(stdin=stdin) as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+        class StartupRequests(ObjectReceiveStream[SessionMessage | Exception]):
+            selecting_era = True
+            probed = False
+
+            @property
+            def last_context(self):
+                return read.last_context
+
+            async def aclose(self):
+                await read.aclose()
+
+            async def receive(self):
+                while True:
+                    item = await read.receive()
+                    if not (self.selecting_era and isinstance(item, SessionMessage)
+                            and isinstance(item.message, types.JSONRPCRequest)):
+                        return item
+                    request = item.message
+                    if self.probed and request.method == "initialize":
+                        try:
+                            types.InitializeRequestParams.model_validate(request.params or {}, by_name=False)
+                        except ValidationError:
+                            # Match the SDK's sanitized reply without committing the era.
+                            error = types.ErrorData(code=types.INVALID_PARAMS, message="Invalid request parameters", data="")
+                            await write.send(SessionMessage(types.JSONRPCError(jsonrpc="2.0", id=request.id, error=error)))
+                            continue
+                    meta = (request.params or {}).get("_meta")
+                    if self.probed or not (request.method == "server/discover" and isinstance(meta, dict)
+                                           and meta.get(types.PROTOCOL_VERSION_META_KEY) == "2026-07-28"):
+                        self.selecting_era = False
+                        return item
+
+                    # SDK 2.4.1 locks the era on the first request. Run only the opening
+                    # discovery in isolation so the client may still fall back to initialize.
+                    probe_in, probe_read = anyio.create_memory_object_stream(1)
+                    probe_write, probe_out = anyio.create_memory_object_stream()
+                    with probe_in, probe_read, probe_write, probe_out:
+                        probe_in.send_nowait(item)
+                        async with anyio.create_task_group() as tasks:
+                            tasks.start_soon(server.run, probe_read, probe_write, options)
+                            reply = await probe_out.receive()
+                            # EOF cancels SDK handlers, so close only after their response.
+                            probe_in.close()
+                    await write.send(reply)
+                    self.probed = True
+
+        startup = StartupRequests()
+        async with write, _replay_from_opening_request(startup) as (opening, replayed):
+            if startup.probed and (opening is None or opening.method != "initialize"):
+                # A malformed modern request must not select legacy. Use the SDK's
+                # modern loop without changing the frame or replaying the probe.
+                async with server.lifespan(server) as state:
+                    await _serve_modern_stream(server, replayed, write, lifespan_state=state, raise_exceptions=False)
+            else:
+                await server.run(replayed, write, options)
 
 
 def run_session(app, gui):

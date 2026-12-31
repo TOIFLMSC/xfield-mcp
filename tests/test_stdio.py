@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import anyio
+from anyio.streams.buffered import BufferedByteReceiveStream
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -17,6 +18,149 @@ from xfield_mcp.stdio_loop import run_stdio
 
 PACKAGE = Path(__file__).resolve().parents[1]
 OFFLINE = ["-B", "-S", "-m", "tests.offline_acceptance"]
+
+
+class StdioNegotiation(unittest.TestCase):
+    modern = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}}}
+    legacy = {"protocolVersion": "2025-11-25", "clientInfo": {"name": "test", "version": "1"},
+              "capabilities": {}}
+
+    @asynccontextmanager
+    async def wire(self):
+        with tempfile.TemporaryFile(mode="w+b") as stderr:
+            with anyio.fail_after(8):
+                async with await anyio.open_process([sys.executable, *OFFLINE, "run.py", "--mode", "simulate"],
+                                                    cwd=PACKAGE, stderr=stderr) as process:
+                    stdout = BufferedByteReceiveStream(process.stdout)
+                    next_id = 0
+
+                    async def batch(*calls, notification=False):
+                        nonlocal next_id
+                        lines, ids = [], []
+                        for method, params in calls:
+                            frame = {"jsonrpc": "2.0", "method": method}
+                            if params is not None:
+                                frame["params"] = params
+                            if not notification:
+                                next_id += 1
+                                frame["id"] = next_id
+                                ids.append(next_id)
+                            lines.append(json.dumps(frame) + "\n")
+                        await process.stdin.send("".join(lines).encode("utf-8"))
+                        replies = []
+                        for request_id in ids:
+                            reply = json.loads(await stdout.receive_until(b"\n", 1 << 20))
+                            self.assertEqual(reply["id"], request_id)
+                            replies.append(reply)
+                        return replies
+
+                    async def exchange(method, params=None, *, notification=False):
+                        replies = await batch((method, params), notification=notification)
+                        return replies[0] if replies else None
+
+                    yield exchange, batch
+                    await process.stdin.aclose()
+                    with self.assertRaises(anyio.EndOfStream):
+                        await stdout.receive()
+                    self.assertEqual(await process.wait(), 0)
+            stderr.seek(0)
+            self.assertEqual(stderr.read(), b"")
+
+    def assert_tools(self, reply):
+        self.assertNotIn("error", reply)
+        self.assertCountEqual([tool["name"] for tool in reply["result"]["tools"]],
+                              ["list_models", "describe_model", "prepare", "submit", "status", "list_jobs", "fetch", "cancel"])
+
+    def test_opening_discover_allows_legacy_initialize_and_tool_list(self):
+        async def scenario():
+            for overlap in (False, True):
+                with self.subTest(overlap=overlap):
+                    async with self.wire() as (exchange, batch):
+                        if overlap:
+                            discover, init = await batch(("server/discover", self.modern), ("initialize", self.legacy))
+                        else:
+                            discover = await exchange("server/discover", self.modern)
+                            init = await exchange("initialize", self.legacy)
+                        self.assertNotIn("error", discover)
+                        self.assertIn("2026-07-28", discover["result"]["supportedVersions"])
+                        self.assertNotIn("error", init)
+                        self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+                        await exchange("notifications/initialized", notification=True)
+                        self.assert_tools(await exchange("tools/list"))
+
+        run_stdio(scenario)
+
+    def test_missing_modern_envelope_after_discover_does_not_select_legacy(self):
+        async def scenario():
+            for notify in (False, True):
+                async with self.wire() as (exchange, _):
+                    self.assertNotIn("error", await exchange("server/discover", self.modern))
+                    if notify:
+                        await exchange("notifications/initialized", notification=True)
+                    missing = await exchange("tools/list")
+                    corrected = await exchange("tools/list", self.modern)
+                    late_init = await exchange("initialize", self.legacy)
+                    with self.subTest(notify=notify, request="missing envelope"):
+                        self.assertEqual(missing.get("error", {}).get("code"), -32602)
+                    with self.subTest(notify=notify, request="corrected envelope"):
+                        self.assert_tools(corrected)
+                    with self.subTest(notify=notify, request="late initialize"):
+                        self.assertEqual(late_init.get("error", {}).get("code"), -32022)
+
+        run_stdio(scenario)
+
+    def test_invalid_initialize_after_discover_leaves_negotiation_open(self):
+        async def scenario():
+            for retry in (True, False):
+                with self.subTest(retry=retry):
+                    async with self.wire() as (exchange, _):
+                        self.assertNotIn("error", await exchange("server/discover", self.modern))
+                        invalid = await exchange("initialize", {})
+                        self.assertEqual(invalid["error"], {"code": -32602, "message": "Invalid request parameters", "data": ""})
+                        if retry:
+                            init = await exchange("initialize", self.legacy)
+                            self.assertNotIn("error", init)
+                            self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+                            await exchange("notifications/initialized", notification=True)
+                            self.assert_tools(await exchange("tools/list"))
+                        else:
+                            await exchange("notifications/initialized", notification=True)
+                            bare = await exchange("tools/list")
+                            modern = await exchange("tools/list", self.modern)
+                            with self.subTest(request="missing envelope"):
+                                self.assertEqual(bare.get("error", {}).get("code"), -32602)
+                            with self.subTest(request="modern envelope"):
+                                self.assert_tools(modern)
+
+        run_stdio(scenario)
+
+    def test_modern_tool_list_selects_era_with_or_without_opening_discover(self):
+        async def scenario():
+            for discover in (False, True):
+                with self.subTest(discover=discover):
+                    async with self.wire() as (exchange, _):
+                        if discover:
+                            probe = await exchange("server/discover", self.modern)
+                            self.assertNotIn("error", probe)
+                        self.assert_tools(await exchange("tools/list", self.modern))
+                        late_init = await exchange("initialize", self.legacy)
+                        self.assertEqual(late_init["error"]["code"], -32022)
+
+        run_stdio(scenario)
+
+    def test_opening_discover_keeps_sdk_validation_and_eof(self):
+        async def scenario():
+            async with self.wire():
+                pass  # EOF before any request.
+            async with self.wire() as (exchange, _):
+                invalid = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                reply = await exchange("server/discover", invalid)
+                self.assertEqual(reply["error"]["code"], -32602)
+            async with self.wire() as (exchange, _):
+                self.assertNotIn("error", await exchange("server/discover", self.modern))
+
+        run_stdio(scenario)
 
 
 class Stdio(unittest.TestCase):
