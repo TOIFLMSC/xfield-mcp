@@ -120,6 +120,22 @@ class LocalTransport(unittest.TestCase):
         return self.call("prepare", operation=mapping.operation, model_id=model, prompt=prompt, parameters={},
                          references=list(references), ceiling="1", currency="USD")
 
+    def test_catalog_transport_excludes_queue_and_file_routes(self):
+        from xfield_mcp.diagnostics import inspect_catalog
+
+        reader = HTTPTransport(lambda: KEY, loopback_port=self.transport.loopback_port, catalog_only=True)
+        for method, path in (("POST", "/queue/test-qwen-edit"), ("PUT", "/queue/model/requests/id/cancel"),
+                             ("GET", "/queue/model/requests/id/status"), ("GET", "/models?kind=video&extra=1")):
+            with self.assertRaisesRegex(Fault, "UNSAFE_ROUTE"):
+                reader.request(Request(method, ORIGIN, path), timeout=2)
+        with self.assertRaisesRegex(Fault, "UNSAFE_ROUTE"):
+            reader.download("https://delivery.invalid/image/sample", check_peer=lambda _: True, timeout=2)
+        self.assertFalse(self.calls)
+        result = inspect_catalog(Adapter(reader, {}, (), (), time.time))
+        self.assertEqual([row["state"] for row in result], ["ok", "ok"])
+        self.assertEqual(self.calls, [("GET", f"/api/v1/models?kind={kind}", f"Bearer {KEY}", b"")
+                                      for kind in ("image", "video")])
+
     def test_four_routes_one_post_each_id_and_binary_delivery(self):
         routes = [("krea2-gonzalomo-v4-snapshot", []), ("test-qwen-edit", ["blue.png", "red.png"]),
                   ("wan-3.0-prime-uncensored", ["red.png", "blue.png"]), ("wan-3.0-prime-i2v-uncensored", ["red.png"])]

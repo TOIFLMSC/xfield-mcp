@@ -28,6 +28,18 @@ If script execution is restricted, enter the same values directly in a stdio cli
 
 The server waits for MCP frames on stdin. Starting it in a plain terminal will not open a chat. Use `--manual` for the tray and local browser, or replace it with `--gui` for a native window. Omitting both in simulation gives a headless connection with no owner approval surface.
 
+## Check catalogs in Manual
+
+Open **Каталоги** in the panel, then choose **Проверить каталоги**. To try the same check **before setup**, without an MCP client, account, journal or queue, run this from the checkout:
+
+```powershell
+.\.venv\Scripts\python.exe -B -X utf8 run.py --manual --catalog
+```
+
+This opens Manual in simulation. It does not contact XField. Expand a model to inspect its input structure. Without a local map, Manual cannot confirm a match. Close the session from the tray. See [live integration notes](docs/live.md) before using any credentials.
+
+The manual check is optional and never grants consent. For each new plan, `prepare` reads the selected model's catalog again, even after a recent check. Before reserving an approved submission, `submit` repeats that read and compares the request with the approved snapshot. If the catalog is unavailable or the model no longer matches, no job is sent. Looking up an existing job does not trigger this preflight.
+
 ## First simulated job
 
 1. In the Windows notification area choose **Открыть панель**. The queue opens without a code. Reloading or reconnecting restores the tab while its original process is alive. For a new tab or process, use the tray again. Keep the one-use opening link private. A browser may copy session storage when duplicating a tab.

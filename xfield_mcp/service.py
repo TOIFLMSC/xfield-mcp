@@ -227,9 +227,9 @@ class Service:
             self.adapter.refresh_connection()
             return ok("MODEL", **self.adapter.describe(model_id))
 
-    def _compile(self, model_id, operation, prompt, parameters, references, ceiling, currency, *, refresh=False):
+    def _compile(self, model_id, operation, prompt, parameters, references, ceiling, currency):
         return self.adapter.prepare(model_id, operation, prompt, parameters, references,
-                                    lambda name: read_reference(self.root / "inputs", name), ceiling, currency, refresh=refresh)
+                                    lambda name: read_reference(self.root / "inputs", name), ceiling, currency)
 
     def _retired_state(self, plan_id):
         record = self.retired.get(plan_id)
@@ -354,8 +354,7 @@ class Service:
         try:
             connection_rev = self.adapter.refresh_connection(paid=True)
             snap, settings, _, amount, map_hash, schema_hash, kind, _ = self._compile(
-                plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, plan.ceiling, plan.currency,
-                refresh=True)
+                plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, plan.ceiling, plan.currency)
             mapping = self.adapter.maps[plan.model_id]
             actual = replace(plan, snapshot=snap, settings=settings, amount=amount, map_hash=map_hash,
                              schema_hash=schema_hash, kind=kind, account_slots=self.adapter.account_slots,

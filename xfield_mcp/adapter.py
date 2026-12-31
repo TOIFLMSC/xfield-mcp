@@ -96,33 +96,44 @@ class Adapter:
             self.connection.check_ready()
         return self.transport.request(request, timeout=15, before_send=before_send, on_retry_after=on_retry_after)
 
-    def catalog(self, kind, *, fresh=False, refresh=False):
-        cached = self.cache.get(kind)
+    def _read_catalog(self, kind):
+        if kind not in ("image", "video"):
+            raise ValueError
+        reply = self._request("GET", f"/models?kind={kind}")
+        if not isinstance(reply, Reply):
+            raise ValueError
+        if reply.status in (401, 403):
+            raise Fault("CHECK_ACCESS", "XField отклонил запрос каталога.", "Проверьте ключ и доступ аккаунта.")
+        if reply.status != 200 or not isinstance(reply.data, dict):
+            raise ValueError
+        records = reply.data.get("data")
+        bounded_json(records, chars=96_000, nodes=8192)
+        if not isinstance(records, list) or len(records) > 256:
+            raise ValueError
+        items = {}
+        for row in records:
+            if not isinstance(row, dict) or row.get("kind", kind) != kind or not segment(row.get("id")):
+                raise ValueError
+            if row["id"] in items:
+                raise ValueError
+            items[row["id"]] = deepcopy(row)
+        return items
+
+    def catalog(self, kind, *, fresh=False):
+        # Fresh callers must verify with the provider, never with a prior snapshot.
+        cached = None if fresh else self.cache.get(kind)
         now = self.now()
         stale = cached is None or not 0 <= now - cached[0] < CATALOG_TTL
-        if stale or refresh:
+        if stale:
             try:
-                reply = self._request("GET", f"/models?kind={kind}")
-                if reply.status in (401, 403):
-                    self.cache.clear()
-                    raise Fault("CHECK_ACCESS", "XField отклонил запрос каталога.", "Проверьте ключ и доступ аккаунта.")
-                if reply.status != 200 or not isinstance(reply.data, dict):
-                    raise ValueError
-                records = reply.data.get("data")
-                bounded_json(records, chars=96_000, nodes=8192)
-                if not isinstance(records, list) or len(records) > 256:
-                    raise ValueError
-                items = {}
-                for row in records:
-                    if not isinstance(row, dict) or row.get("kind", kind) != kind or not segment(row.get("id")):
-                        raise ValueError
-                    if row["id"] in items:
-                        raise ValueError
-                    items[row["id"]] = deepcopy(row)
-                cached = self.cache[kind] = (now, items)
+                cached = self.cache[kind] = (now, self._read_catalog(kind))
                 stale = False
+            except Fault as fault:
+                if fault.code == "CHECK_ACCESS":
+                    self.cache.clear()
+                raise
             except (ValueError, OSError, sqlite3.Error):
-                if cached is None or fresh:
+                if cached is None:
                     raise Fault("CATALOG_UNAVAILABLE", "Нет свежего каталога XField.", "Повторите просмотр каталога.") from None
         return cached[0], cached[1], stale
 
@@ -146,12 +157,12 @@ class Adapter:
                                reason=reason or ("STALE_CATALOG" if stale else None)))
         return dict(models=models, catalog_at=stamp, stale=stale)
 
-    def model(self, model, *, fresh=False, refresh=False):
+    def model(self, model, *, fresh=False):
         if fresh and model not in self.maps:
             raise Fault("UNSUPPORTED_MODEL", "Для ID нет разрешённой карты XField.")
         kinds = (self.maps[model].kind,) if model in self.maps else ("image", "video")
         for kind in kinds:
-            stamp, entries, stale = self.catalog(kind, fresh=fresh, refresh=refresh)
+            stamp, entries, stale = self.catalog(kind, fresh=fresh)
             if model not in entries:
                 continue
             mapping, reason = self._support(model, entries[model], kind)
@@ -173,8 +184,8 @@ class Adapter:
                                       rounding="ceiling_cent"))
         return result
 
-    def prepare(self, model, operation, prompt, parameters, references, read_reference, ceiling, currency, *, refresh=False):
-        mapping, _ = self.model(model, fresh=True, refresh=refresh)
+    def prepare(self, model, operation, prompt, parameters, references, read_reference, ceiling, currency):
+        mapping, _ = self.model(model, fresh=True)
         if (operation != mapping.operation or not 1 <= len(prompt) <= 4000
                 or not mapping.ref_min <= len(references) <= mapping.ref_max):
             raise Fault("INVALID_INPUT", "Операция, длина текста или число файлов вне допустимых границ.")

@@ -21,6 +21,7 @@
       <div id="profile" hidden><span id="profile-mode"></span><span id="profile-pause"></span><span id="profile-budget"></span><span id="profile-slots" role="img" aria-describedby="profile-slots-help"></span>
         <span id="profile-slots-help" class="sr-only">Предел параллельных заданий. Задания с неизвестным исходом отправки занимают место до сверки.</span>
       </div>
+      <button id="catalog-open" class="tool" type="button" aria-haspopup="dialog" aria-controls="catalog-dialog" hidden>Каталоги</button>
       <button id="settings-open" class="tool" type="button" aria-haspopup="dialog" hidden>Лимиты</button>
     </div>
   </header>
@@ -95,6 +96,22 @@
   </main>
   <dialog id="queue-drawer" aria-labelledby="queue-title"></dialog>
   <dialog id="stage-dialog" aria-label="Развёрнутый просмотр входов"></dialog>
+  <main id="catalog-only" hidden></main>
+  <dialog id="catalog-dialog" aria-labelledby="catalog-title">
+    <section id="catalog" aria-labelledby="catalog-title">
+      <div class="dialog-heading">
+        <h2 id="catalog-title" tabindex="-1">Каталоги моделей</h2>
+        <button id="catalog-close" class="tool" type="button">Закрыть</button>
+      </div>
+      <div class="settings-body">
+        <p id="catalog-mode"></p>
+        <p id="catalog-note" class="quiet">Проверка читает каталоги изображений и видео. Она не подтверждает право на генерацию или цены.</p>
+        <button id="catalog-check" class="fd-primary" data-fd="action" type="button" aria-describedby="catalog-mode catalog-note">Проверить каталоги</button>
+        <p id="catalog-status" role="status" tabindex="-1"></p>
+        <div id="catalog-results"></div>
+      </div>
+    </section>
+  </dialog>
   <dialog id="settings" aria-labelledby="settings-title">
     <div class="dialog-heading">
       <h2 id="settings-title">Лимиты и пауза</h2>

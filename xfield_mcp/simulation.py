@@ -127,7 +127,26 @@ class SyntheticTransport:
             on_retry_after(result.retry_after)
         return result
 
+    def _catalog(self, path):
+        if path not in ("/models?kind=image", "/models?kind=video"):
+            raise Fault("UNSAFE_ROUTE")
+        kind = path.split("=")[1]
+        models = [dict(id=model, kind=kind, available=True, provider="xfield", input_schema=mapping.schema)
+                  for model, mapping in self.maps.items() if mapping.kind == kind]
+        if kind == "image":
+            for entry in models:
+                if entry["id"] == "test-other-provider":
+                    entry["provider"] = "different"
+                elif entry["id"] == "test-incompatible":
+                    entry["input_schema"] = {"$ref": "https://invalid.test/schema"}
+            models.append(dict(id="test-unmapped", kind=kind, available=True, provider="xfield"))
+        return Reply(200, {"data": models})
+
     def _execute(self, request, attempt):
+        if self.path is None:  # Manual before setup: no journal, provider database or queue.
+            if request.method != "GET" or request.body:
+                raise Fault("UNSAFE_ROUTE")
+            return self._catalog(request.path)
         with self._db() as db:
             db.execute("INSERT INTO calls VALUES (?,?)", (request.method, request.path))
             if request.method == "POST":
@@ -136,17 +155,7 @@ class SyntheticTransport:
                 if request.method == method and request.path.endswith(suffix):
                     return self.replies.pop((method, suffix))
             if request.method == "GET" and request.path in ("/models?kind=image", "/models?kind=video"):
-                kind = request.path.split("=")[1]
-                models = [dict(id=model, kind=kind, available=True, provider="xfield", input_schema=mapping.schema)
-                          for model, mapping in self.maps.items() if mapping.kind == kind]
-                if kind == "image":
-                    for entry in models:
-                        if entry["id"] == "test-other-provider":
-                            entry["provider"] = "different"
-                        elif entry["id"] == "test-incompatible":
-                            entry["input_schema"] = {"$ref": "https://invalid.test/schema"}
-                    models.append(dict(id="test-unmapped", kind=kind, available=True, provider="xfield"))
-                return Reply(200, {"data": models})
+                return self._catalog(request.path)
             parts = request.path.strip("/").split("/")
             if len(parts) < 2 or parts[0] != "queue" or parts[1] not in self.maps:
                 return Reply(404, {})
