@@ -96,6 +96,17 @@
   </main>
   <dialog id="queue-drawer" aria-labelledby="queue-title"></dialog>
   <dialog id="stage-dialog" aria-label="Развёрнутый просмотр входов"></dialog>
+  <dialog id="job-dialog" aria-labelledby="job-title">
+    <div class="dialog-heading">
+      <h2 id="job-title">Действия с заданием</h2>
+      <button id="job-close" class="tool" type="button" autofocus>Закрыть</button>
+    </div>
+    <div class="settings-body">
+      <div id="job-info"></div>
+      <p id="job-feedback" role="status" tabindex="-1"></p>
+      <div id="job-options"></div>
+    </div>
+  </dialog>
   <main id="catalog-only" hidden></main>
   <dialog id="catalog-dialog" aria-labelledby="catalog-title">
     <section id="catalog" aria-labelledby="catalog-title">
@@ -127,11 +138,16 @@
             <p id="key-status" role="status" tabindex="-1"></p>
           </form>
         </template>
-        <p id="catalog-mode"></p>
-        <p id="catalog-note" class="quiet">Раскройте модель, чтобы проверить параметры и тариф. Расчёт округляется вверх до сотых и не разрешает списание.</p>
-        <button id="catalog-check" class="fd-primary" data-fd="action" type="button" aria-describedby="catalog-mode catalog-note">Проверить каталоги</button>
-        <p id="catalog-status" role="status" tabindex="-1"></p>
-        <div id="catalog-results"></div>
+        <div id="catalog-tools">
+          <p id="catalog-warning" role="status" hidden></p>
+          <p id="catalog-mode"></p>
+          <p id="catalog-note" class="quiet">Раскройте модель, чтобы проверить параметры и тариф. Расчёт округляется вверх до сотых и не разрешает списание.</p>
+          <button id="catalog-check" class="fd-primary" data-fd="action" type="button" aria-describedby="catalog-mode catalog-note">Проверить каталоги</button>
+          <p id="catalog-status" role="status" tabindex="-1"></p>
+          <p id="catalog-updated" class="quiet" hidden>Последняя проверка: <time></time></p>
+          <p id="model-status" class="hint" role="status"></p>
+          <div id="catalog-results"></div>
+        </div>
       </div>
     </section>
   </dialog>
@@ -149,14 +165,14 @@
           <p class="quiet">Локальный лимит не показывает баланс XField.</p>
         </details>
       </section>
+      <p id="currency-warning" class="quiet" hidden></p>
+      <div id="legacy-budget" class="setting setting-switch" hidden>
+        <label for="shared-budget">Перейти на общий бюджет</label>
+        <input id="shared-budget" type="checkbox" role="switch" aria-describedby="shared-help" autocomplete="off">
+        <p id="shared-help" class="quiet">Снимет прежние лимиты и разрешит все виды генерации, включая отключённые.</p>
+      </div>
       <div id="switches"></div>
       <div id="fields"></div>
-      <p id="zero-help" class="quiet">Нулевой лимит отключает операцию.</p>
-      <details id="advanced-settings">
-        <summary aria-describedby="advanced-error">Дополнительные настройки</summary>
-        <div id="advanced-fields"></div>
-      </details>
-      <p id="advanced-error" class="field-error" aria-live="polite"></p>
     </div>
     <div class="settings-footer">
       <p class="quiet">Сохранение изменений аннулирует прежние планы. Уже отправленные задания продолжат выполняться.</p>

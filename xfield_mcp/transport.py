@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
 from urllib.parse import urlsplit
 
-from .adapter import ORIGIN, Download, Reply
+from .adapter import ORIGIN, Download, Reply, delivery_target
 from .catalog import CatalogNumber
 from .common import Fault, bounded_json
 
@@ -21,6 +21,10 @@ CATALOG_PATHS = ("/models?kind=image", "/models?kind=video")
 JSON_LIMIT = 512 * 1024
 DNS_SLOTS = threading.BoundedSemaphore(8)
 API_PATH = re.compile(r"/queue/[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/requests/[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/status|/cancel)?)?")
+FAKE_IP = ipaddress.IPv4Network("198.18.0.0/15")
+V4_SPECIAL = ipaddress.IPv4Network("192.0.0.0/24")
+V6_UNICAST = ipaddress.IPv6Network("2000::/3")
+V6_SPECIAL = tuple(map(ipaddress.IPv6Network, ("2001::/23", "2002::/16", "3fff::/20")))
 
 
 class DNSFailure(OSError):
@@ -46,7 +50,16 @@ def _remaining(deadline):
     return seconds
 
 
-def _resolve(host, deadline):
+def _external_address(ip):
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        return ip in FAKE_IP or ip.is_global and not ip.is_multicast and ip not in V4_SPECIAL
+    # Native global unicast only: no local, compatible, NAT64 or transition addresses.
+    return ip.is_global and ip in V6_UNICAST and not any(ip in network for network in V6_SPECIAL)
+
+
+def _resolve(host, deadline, *, external_only=False):
     if not DNS_SLOTS.acquire(blocking=False):
         raise DNSFailure("DNS resolver is busy")
     answers = Queue(maxsize=1)
@@ -74,15 +87,18 @@ def _resolve(host, deadline):
                     or family == socket.AF_INET6 and len(endpoint) == 4 and ip.version == 6
                     and not ip.scope_id and endpoint[3] == 0)):
                 raise ValueError
+            if external_only and not _external_address(ip):
+                raise Fault("UNSAFE_DELIVERY", "Адрес выдачи не разрешён.")
     except (IndexError, TypeError, ValueError):
         raise DNSFailure("Invalid DNS endpoint") from None
     # One resolution and one connect. No fallback or connection retry on failure.
     return records[0][0], records[0][-1]
 
 
-def _connect(host, deadline, *, loopback_port=None, cancelled=None):
-    # Production connects directly to the numeric answer regardless of IP visibility.
-    family, address = (socket.AF_INET, ("127.0.0.1", loopback_port)) if loopback_port else _resolve(host, deadline)
+def _connect(host, deadline, *, loopback_port=None, cancelled=None, external_only=False):
+    # Resolve once and connect directly to that numeric answer; authenticate the original hostname below.
+    family, address = ((socket.AF_INET, ("127.0.0.1", loopback_port)) if loopback_port
+                       else _resolve(host, deadline, external_only=external_only))
     raw = current = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
     try:
         if cancelled is not None and cancelled():
@@ -210,7 +226,8 @@ class HTTPTransport:
 
     @contextmanager
     def _exchange(self, host, method, target, *, headers, body=None, timeout, before_send=None,
-                  on_retry_after=None, prepare_send=None, send_guard=None, post_guard=None, api_request=False):
+                  on_retry_after=None, prepare_send=None, send_guard=None, post_guard=None, api_request=False,
+                  external_only=False):
         deadline = time.monotonic() + timeout
         current = None
         timeout_gate = threading.Lock()
@@ -243,7 +260,7 @@ class HTTPTransport:
         connection.auto_open = 0
         connection.response_class = StrictResponse
         try:
-            current = _connect(host, deadline, loopback_port=self.loopback_port)
+            current = _connect(host, deadline, loopback_port=self.loopback_port, external_only=external_only)
             connection.sock = current
             if prepare_send is not None:
                 prepare_send()
@@ -342,13 +359,14 @@ class HTTPTransport:
                 raise InvalidJSONResponse("invalid XField response") from None
             return Reply(response.status, data, after)
 
-    def download(self, url, *, timeout, before_send=None, on_retry_after=None):
+    def download(self, url, *, timeout, before_send=None, on_retry_after=None, external_only=False):
         if self.catalog_only:
             raise Fault("UNSAFE_ROUTE")
-        target = urlsplit(url)
+        target = delivery_target(url, external_only=external_only)
         path = target.path + ("?" + target.query if target.query else "")
         manager = self._exchange(target.hostname, "GET", path, headers={"Connection": "close", "Accept-Encoding": "identity"},
-                                 timeout=timeout, before_send=before_send, on_retry_after=on_retry_after)
+                                 timeout=timeout, before_send=before_send, on_retry_after=on_retry_after,
+                                 external_only=external_only)
         response = manager.__enter__()
         try:
             if response is None:

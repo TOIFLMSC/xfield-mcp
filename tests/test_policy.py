@@ -3,12 +3,42 @@ from dataclasses import replace
 from datetime import datetime
 from unittest.mock import patch
 
-from test_contract import KREA, WAN, Rig
+from test_contract import KREA, QWEN, WAN, Rig
 from xfield_mcp import simulation
 from xfield_mcp.common import Fault
 
 
 class PolicyChecks(Rig, unittest.TestCase):
+    def test_v5_legacy_caps_survive_reopen_until_owner_saves_daily_policy(self):
+        journal = self.app.journal
+        legacy = journal.save_policy(replace(journal.policy(), daily=25, create=10, edit=0, video=0, wait=45))
+        job = self.complete(self.prepare())
+        other, transport, consent = simulation.open_session(self.root, now=lambda: self.now)
+        self.addCleanup(other.close)
+        self.assertEqual(other.journal.policy(), legacy)
+        args = dict(model_id=QWEN, operation="image.edit", prompt="synthetic", parameters={}, references=["red.png"])
+        legacy_plan = other.call("prepare", args)
+        with self.assertRaisesRegex(Fault, "PRICE_LIMIT"):
+            consent.review(legacy_plan["plan_id"], lambda _: True)
+        saved = other.journal.save_policy(replace(legacy, create=25, edit=25, video=25, wait=600))
+        self.assertEqual(saved.revision, legacy.revision + 1)
+        self.assertEqual(other.journal.get(job["job_id"])["state"], "COMPLETED")
+        self.assertEqual(other.journal.budget()["available"], 15)
+        self.assertFalse(consent.review(legacy_plan["plan_id"], lambda _: True))
+        plan = other.call("prepare", args)
+        self.assertTrue(consent.review(plan["plan_id"], lambda _: True))
+        self.assertEqual(other.call("submit", dict(plan_id=plan["plan_id"]))["state"], "ACCEPTED")
+        self.assertEqual(transport.count("POST"), 2)
+
+    def test_daily_only_policy_reports_insufficient_budget_not_an_operation_cap(self):
+        journal = self.app.journal
+        journal.save_policy(replace(journal.policy(), daily=9, create=9, edit=9, video=9))
+        plan = self.prepare()
+        self.assertEqual((plan["state"], plan["amount"]), ("PREPARED", "0.10"))
+        with self.assertRaisesRegex(Fault, "BUDGET_LIMIT"):
+            self.approve(plan)
+        self.assertEqual(self.transport.count("POST"), 0)
+
     def test_waiting_is_shared_but_only_origin_can_submit_and_either_owner_can_revoke(self):
         other, _, _ = simulation.open_session(self.root, now=lambda: self.now)
         self.addCleanup(other.close)

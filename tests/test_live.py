@@ -2,7 +2,8 @@ import socket
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
@@ -11,9 +12,11 @@ from unittest.mock import patch
 from xfield_mcp import live
 from xfield_mcp.adapter import Adapter, ORIGIN, Reply, Request
 from xfield_mcp.common import Fault, canonical
+from xfield_mcp.policy import ACCOUNT_MAX
 from xfield_mcp.transport import API, HTTPTransport
 
 MODEL = "test-verified-image"
+LIVE_MODEL = "krea2-gonzalomo-v4-snapshot"
 
 
 def contract():
@@ -29,6 +32,13 @@ def contract():
 
 
 class CatalogDiagnostic(unittest.TestCase):
+    def test_contract_accepts_maps_without_static_tariffs(self):
+        data = contract()
+        del data["maps"][MODEL]["tariff"]
+        profile = live.read_contract(canonical(data))
+        self.assertEqual(profile.maps[MODEL].rates, ())
+        self.assertEqual(profile.maps[MODEL].request_hash(), live.read_contract(canonical(contract())).maps[MODEL].request_hash())
+
     def test_reuses_fixed_reads_and_returns_only_structural_model_data(self):
         from xfield_mcp import diagnostics
 
@@ -439,6 +449,367 @@ class CatalogDiagnostic(unittest.TestCase):
 
 
 class LiveProfile(unittest.TestCase):
+    def test_manual_creates_one_profile_without_import_and_reuses_the_dpapi_context(self):
+        for redirected in (False, True):
+            with self.subTest(redirected=redirected), self.profile_paths(redirected=redirected) as paths:
+                project, source, logical, physical = paths
+                source.unlink()
+                state = physical if redirected else logical
+                app = live.open_manual(project, now=lambda: 123)
+                try:
+                    connection = app.adapter.connection
+                    profile = connection.contract()
+                    self.assertTrue(profile.automatic)
+                    self.assertEqual((profile.maps, profile.slots, profile.hosts), ({}, ACCOUNT_MAX, None))
+                    self.assertEqual(profile.allowed, frozenset(live.AUTO_MODELS))
+                    self.assertIn(LIVE_MODEL, profile.allowed)
+                    self.assertEqual((app.journal.now(), app.journal.policy().daily, app.journal.policy().enabled), (123, 0, False))
+                    self.assertEqual(app.journal.path, state / "journal.sqlite3")
+                    self.assertEqual(app.call("list_jobs", {})["jobs"], [])
+                    with self.assertRaisesRegex(Fault, "KEY_REQUIRED"):
+                        connection.credential()
+                    connection.save_key("offline-fixture")
+                    identity, context = app.journal.identity, connection.context
+                    binding = (state / "binding.json").read_bytes()
+                    self.assertTrue(state.with_suffix(".initialized").is_file())
+                finally:
+                    app.close()
+
+                app = live.open_manual(project)
+                try:
+                    connection = app.adapter.connection
+                    self.assertEqual((app.journal.identity, connection.context), (identity, context))
+                    self.assertEqual(connection.credential(), "offline-fixture")
+                    self.assertEqual((state / "binding.json").read_bytes(), binding)
+                    self.assertEqual(connection.contract(), profile)
+                finally:
+                    app.close()
+
+    def test_manual_never_recreates_damaged_or_missing_profile_parts(self):
+        cases = (("state", None, "UNSAFE_ROOT"), ("binding.json", None, "UNSAFE_ROOT"),
+                 ("binding.json", b"{}", "UNSAFE_ROOT"), ("journal.sqlite3", None, "JOURNAL_UNAVAILABLE"),
+                 ("journal.sqlite3", b"damaged", "JOURNAL_UNAVAILABLE"),
+                 ("journal-witness.sqlite3", None, "JOURNAL_UNAVAILABLE"))
+        for leaf, data, error in cases:
+            with self.subTest(leaf=leaf, data=data), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                project, state = root / "project", root / "state"
+                project.mkdir()
+                live.open_manual(project, state=state).close()
+                target = state if leaf == "state" else state / leaf
+                if data is None:
+                    target.rename(root / "saved")
+                else:
+                    target.write_bytes(data)
+                with self.assertRaisesRegex(Fault, error):
+                    live.open_manual(project, state=state).close()
+                self.assertTrue(state.with_suffix(".initialized").is_file())
+                if data is None:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), data)
+
+    def test_manual_recovers_queue_and_manages_key_without_a_readable_contract(self):
+        for broken in (None, b"{}"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                project, state = root / "project", root / "state"
+                project.mkdir()
+                old = contract()
+                live.provision_bytes(state, project, canonical(old))
+                app = live.open_live(project, state=state)
+                target = state / "contract.json"
+                args = dict(model_id=MODEL, operation="image.generate", prompt="offline fixture", parameters={}, references=[])
+                try:
+                    connection = app.adapter.connection
+                    connection.save_key("offline-original")
+                    policy = app.journal.save_policy(replace(app.journal.policy(), daily=500, create=500, currency="USD",
+                                                            slots=2, enabled=True))
+                    status = connection.owner_status(app.journal)[1]
+                    self.assertEqual(connection.owner_status(app.journal, include_models=True),
+                                     (policy, status, connection.contract()))
+                    row = dict(id=MODEL, input_schema=old["maps"][MODEL]["schema"],
+                               pricing=dict(currency="USD", unit="request", amount="0.10"))
+                    with patch.object(app.adapter.transport, "request", return_value=Reply(200, dict(data=[row]))):
+                        prepared = app.call("prepare", args)
+                        approved = app.call("prepare", dict(args, prompt="another offline fixture"))
+                    self.assertEqual(prepared["state"], "PREPARED")
+                    self.assertEqual(approved["state"], "PREPARED")
+                    plan = app.plans[prepared["plan_id"]]
+                    with app.journal.attempt_lease() as attempt:
+                        self.assertTrue(app.journal.confirm_waiting(plan, attempt))
+                        self.assertTrue(app.journal.reserve(plan, attempt)[1])
+                    identity = app.journal.identity
+                    app.owner_decision(approved["plan_id"], approved["fingerprint"], True)
+                    if broken is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(broken)
+                    with patch.object(app.adapter.transport, "request") as request:
+                        submission = app.call("submit", dict(plan_id=approved["plan_id"], fingerprint=approved["fingerprint"]))
+                        self.assertEqual(submission["state"], "PLAN_CHANGED")
+                        request.assert_not_called()
+                finally:
+                    app.close()
+
+                app = live.open_manual(project, state=state)
+                try:
+                    self.assertEqual(app.journal.identity, identity)
+                    queue = app.call("list_jobs", {})
+                    self.assertEqual((queue["state"], queue["profile_error"], queue["effective_slots"]),
+                                     ("JOBS", "UNVERIFIED_PROFILE", 0))
+                    job, = queue["jobs"]
+                    self.assertEqual((job["job_id"], job["state"]), (attempt, "UNKNOWN_SUBMISSION"))
+                    with patch.object(app.adapter.transport, "request") as request:
+                        self.assertEqual(app.call("prepare", args)["state"], "UNVERIFIED_PROFILE")
+                        request.assert_not_called()
+
+                    connection = app.adapter.connection
+                    self.assertEqual(connection.owner_status(app.journal, include_models=True), (policy, status, None))
+                    self.assertEqual(connection.owner_status(app.journal), (policy, status))
+                    self.assertEqual(connection.update_key(app.journal, status["revision"], "offline-replacement")[0], "saved")
+                    self.assertEqual(connection.credential(), "offline-replacement")
+                    if broken is None:
+                        self.assertFalse(target.exists())
+                    else:
+                        self.assertEqual(target.read_bytes(), broken)
+                finally:
+                    app.close()
+
+    def test_manual_migrates_legacy_live_maps_without_changing_owner_settings(self):
+        for hosts, account_slots, model_slots, expected_slots in ((None, 1, 2, 1), ([], 4, 2, 2),
+                                                                 (["delivery.invalid"], 4, 4, 3)):
+            with self.subTest(hosts=hosts, account_slots=account_slots), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                project, state = root / "project", root / "state"
+                project.mkdir()
+                old = contract()
+                supported = dict(old["maps"][MODEL], slots=model_slots)
+                old.update(access_until=1, account_slots=account_slots, allowed_models=[LIVE_MODEL, MODEL],
+                           maps={LIVE_MODEL: supported, MODEL: dict(supported, slots=1),
+                                 "seedream-5.5-edit": dict(supported, slots=1)})
+                if hosts is None:
+                    del old["delivery_hosts"]
+                else:
+                    old["delivery_hosts"] = hosts
+                live.provision_bytes(state, project, canonical(old))
+                app = live.open_live(project, state=state)
+                try:
+                    connection = app.adapter.connection
+                    connection.save_key("offline-existing")
+                    identity = app.journal.identity
+                    before = app.journal.save_policy(replace(app.journal.policy(), daily=670, create=170, edit=0,
+                                                             video=470, currency="USD", slots=3, paused=True,
+                                                             enabled=True, wait=40))
+                    binding, key = ((state / name).read_bytes() for name in ("binding.json", "key.dpapi"))
+                finally:
+                    app.close()
+
+                app = live.open_manual(project, state=state)
+                try:
+                    connection = app.adapter.connection
+                    profile = connection.contract()
+                    self.assertEqual(profile.account, old["account_id"])
+                    self.assertEqual(profile.hosts, None if hosts is None else frozenset(hosts))
+                    self.assertEqual(profile.allowed, frozenset({LIVE_MODEL}))
+                    self.assertTrue(profile.automatic)
+                    self.assertEqual((profile.slots, profile.maps), (ACCOUNT_MAX, {}))
+                    self.assertEqual(connection.credential(), "offline-existing")
+                    if hosts == []:
+                        with self.assertRaisesRegex(Fault, "UNVERIFIED_PROFILE"):
+                            connection.check_ready(paid=True)
+                    else:
+                        self.assertEqual(connection.check_ready(paid=True)[0], profile)
+                    self.assertEqual(app.journal.identity, identity)
+                    after = app.journal.policy()
+                    self.assertGreater(after.revision, before.revision)
+                    self.assertEqual(replace(after, revision=before.revision), replace(before, slots=expected_slots))
+                    self.assertEqual((state / "binding.json").read_bytes(), binding)
+                    self.assertEqual((state / "key.dpapi").read_bytes(), key)
+                    stored = (state / "contract.json").read_bytes()
+                    for obsolete in (b'"maps"', b'"schema"', b'"tariff"', b'"access_until"', b'"account_slots"'):
+                        self.assertNotIn(obsolete, stored)
+                finally:
+                    app.close()
+                app = live.open_manual(project, state=state)
+                try:
+                    self.assertEqual(app.journal.policy(), after)
+                    self.assertEqual((state / "contract.json").read_bytes(), stored)
+                finally:
+                    app.close()
+
+    def test_open_live_leaves_a_synthetic_contract_unchanged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            raw = canonical(contract())
+            live.provision_bytes(state, project, raw)
+            app = live.open_live(project, state=state)
+            try:
+                profile = app.adapter.connection.contract()
+                self.assertFalse(profile.automatic)
+                self.assertIn(MODEL, profile.maps)
+                self.assertEqual(profile.allowed, frozenset({MODEL}))
+                self.assertEqual((state / "contract.json").read_bytes(), raw)
+                self.assertEqual(app.journal.policy().revision, 0)
+            finally:
+                app.close()
+
+    def test_manual_with_only_retired_ids_starts_with_no_models_and_allows_owner_to_enable_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            old = dict(contract(), access_until=1, account_slots=1)
+            live.provision_bytes(state, project, canonical(old))
+            app = live.open_manual(project, state=state)
+            try:
+                connection = app.adapter.connection
+                profile = connection.contract()
+                self.assertTrue(profile.automatic)
+                self.assertEqual((profile.allowed, profile.slots, profile.access_until), (frozenset(), ACCOUNT_MAX, None))
+                connection.save_key("offline-existing")
+                with self.assertRaisesRegex(Fault, "UNVERIFIED_PROFILE"):
+                    connection.check_ready(paid=True)
+                with self.assertRaisesRegex(Fault, "UNSUPPORTED_MODEL"):
+                    connection.set_model(app.journal, app.journal.policy().revision, MODEL, True)
+                connection.set_model(app.journal, app.journal.policy().revision, LIVE_MODEL, True)
+                self.assertEqual(connection.check_ready(paid=True)[0].allowed, frozenset({LIVE_MODEL}))
+                self.assertEqual(app.journal.policy().slots, 0)
+            finally:
+                app.close()
+
+    def test_manual_slot_migration_applies_once_to_visible_limits_and_dispatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            old = contract()
+            mapping = old["maps"][MODEL]
+            old.update(account_slots=1, allowed_models=[LIVE_MODEL], maps={LIVE_MODEL: mapping})
+            live.provision_bytes(state, project, canonical(old))
+            app = live.open_live(project, state=state)
+            try:
+                app.adapter.connection.save_key("offline-existing")
+                app.journal.save_policy(replace(app.journal.policy(), daily=500, create=500, currency="USD",
+                                                slots=3, enabled=True))
+            finally:
+                app.close()
+
+            row = dict(id=LIVE_MODEL, input_schema=mapping["schema"], pricing=dict(currency="USD", unit="request", amount="0.10"))
+
+            def reserve(app, index):
+                with patch.object(app.adapter.transport, "request", return_value=Reply(200, dict(data=[row]))):
+                    prepared = app.call("prepare", dict(model_id=LIVE_MODEL, operation="image.generate",
+                                                        prompt=f"offline slot {index}", parameters={}, references=[]))
+                self.assertEqual(prepared["state"], "PREPARED", prepared)
+                plan = app.plans[prepared["plan_id"]]
+                with app.journal.attempt_lease() as attempt:
+                    self.assertTrue(app.journal.confirm_waiting(plan, attempt))
+                    result, reserved = app.journal.reserve(plan, attempt)
+                    if not reserved:
+                        return result.code
+                    return app.journal.submitted(attempt, "ACCEPTED", f"offline-{index}", 0)["state"]
+
+            app = live.open_manual(project, state=state)
+            try:
+                policy = app.journal.policy()
+                self.assertEqual((policy.slots, app.call("list_jobs", {})["effective_slots"]), (1, 1))
+                self.assertEqual(reserve(app, 1), "ACCEPTED")
+                self.assertEqual(reserve(app, 2), "NO_SLOT")
+                app.journal.save_policy(replace(policy, slots=3))
+                self.assertEqual(app.call("list_jobs", {})["effective_slots"], 3)
+                self.assertEqual(reserve(app, 3), "ACCEPTED")
+            finally:
+                app.close()
+            app = live.open_manual(project, state=state)
+            try:
+                self.assertEqual((app.journal.policy().slots, app.call("list_jobs", {})["effective_slots"]), (3, 3))
+                self.assertEqual(reserve(app, 4), "ACCEPTED")
+                self.assertEqual(reserve(app, 5), "NO_SLOT")
+                queue = app.call("list_jobs", {})
+                self.assertEqual({item["request_id"] for item in queue["jobs"]}, {"offline-1", "offline-3", "offline-4"})
+                self.assertEqual(queue["budget"]["reserved"], 30)
+            finally:
+                app.close()
+
+    def test_manual_model_changes_reject_stale_and_invalid_input_and_persist(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            app = live.open_manual(project, state=state)
+            other = live.open_manual(project, state=state)
+            try:
+                connection = app.adapter.connection
+                policy = app.journal.save_policy(replace(app.journal.policy(), daily=710, create=710, edit=710,
+                                                        video=710, currency="USD", slots=2, enabled=True,
+                                                        paused=True, shared_budget=True))
+                connection.save_key("offline-original")
+                status = connection.owner_status(app.journal)[1]
+                raw = (state / "contract.json").read_bytes()
+                for revision, model, enabled in ((policy.revision - 1, LIVE_MODEL, False), (True, LIVE_MODEL, False),
+                                                  (policy.revision, [], False), (policy.revision, LIVE_MODEL, 0),
+                                                  (policy.revision, "unknown-model", True)):
+                    with self.subTest(revision=revision, model=model, enabled=enabled), self.assertRaises(Fault):
+                        connection.set_model(app.journal, revision, model, enabled)
+                self.assertEqual(app.journal.policy(), policy)
+                self.assertEqual((state / "contract.json").read_bytes(), raw)
+
+                self.assertIsNone(connection.set_model(app.journal, policy.revision, LIVE_MODEL, False))
+                saved = app.journal.policy()
+                self.assertGreater(saved.revision, policy.revision)
+                self.assertEqual(replace(saved, revision=policy.revision), policy)
+                peer = other.adapter.connection
+                switched = peer.owner_status(other.journal)[1]
+                self.assertNotEqual(switched["revision"], status["revision"])
+                self.assertEqual(switched["key_version"], status["key_version"])
+                self.assertNotIn(LIVE_MODEL, peer.contract().allowed)
+                with self.assertRaisesRegex(Fault, "POLICY_CONFLICT"):
+                    peer.set_model(other.journal, policy.revision, LIVE_MODEL, True)
+                self.assertIsNone(peer.set_model(other.journal, saved.revision, LIVE_MODEL, False))
+                self.assertEqual(app.journal.policy(), saved)
+            finally:
+                other.close()
+                app.close()
+            app = live.open_manual(project, state=state)
+            try:
+                connection = app.adapter.connection
+                self.assertNotIn(LIVE_MODEL, connection.contract().allowed)
+                self.assertIsNone(connection.set_model(app.journal, saved.revision, LIVE_MODEL, True))
+                self.assertIn(LIVE_MODEL, connection.contract().allowed)
+                self.assertGreater(app.journal.policy().revision, saved.revision)
+                restored = connection.owner_status(app.journal)[1]
+                self.assertEqual(restored["key_version"], status["key_version"])
+                result, replaced = connection.update_key(app.journal, restored["revision"], "offline-replacement")
+                self.assertEqual(result, "saved")
+                self.assertNotEqual(replaced["key_version"], restored["key_version"])
+            finally:
+                app.close()
+
+    def test_only_an_omitted_delivery_field_enables_automatic_delivery(self):
+        document = contract()
+        del document["delivery_hosts"]
+        automatic = live.read_contract(canonical(document))
+        closed = live.read_contract(canonical(dict(document, delivery_hosts=[])))
+        explicit = live.read_contract(canonical(contract()))
+        self.assertIsNone(automatic.hosts)
+        self.assertEqual(closed.hosts, frozenset())
+        self.assertEqual(explicit.hosts, frozenset({"delivery.invalid"}))
+        for invalid in (None, "delivery.invalid", ["localhost"], ["127.0.0.1"], ["relay.invalid:443"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(Fault, "UNVERIFIED_PROFILE"):
+                live.read_contract(canonical(dict(document, delivery_hosts=invalid)))
+
+        connection = live.LiveConnection.__new__(live.LiveConnection)
+        with (patch.object(connection, "contract", side_effect=[automatic, explicit, closed]),
+              patch.object(connection, "_blob", return_value=b"fixture"), patch.object(connection, "_decrypt") as decrypt):
+            self.assertIs(connection.check_ready(paid=True)[0], automatic)
+            self.assertIs(connection.check_ready(paid=True)[0], explicit)
+            with self.assertRaisesRegex(Fault, "UNVERIFIED_PROFILE"):
+                connection.check_ready(paid=True)
+            self.assertEqual(decrypt.call_count, 2)
+
     def test_local_verified_map_alone_is_not_a_payable_live_tariff(self):
         from types import SimpleNamespace
 
@@ -467,6 +838,193 @@ class LiveProfile(unittest.TestCase):
         row = dict(id=MODEL, input_schema=mapping.schema, pricing=dict(pricing, expires_at=clock + 60))
         _, _, _, amount, _, _, _, expiry = adapter.prepare(*args)
         self.assertEqual((amount, expiry), ("0.10", clock + 60))
+
+    @contextmanager
+    def profile_paths(self, *, redirected=True, wrong_target=False, cache_exists=True):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, local, source = root / "project", root / "local", root / "contract.json"
+            project.mkdir()
+            local.mkdir()
+            source.write_bytes(canonical(contract()))
+            logical = local / "XField-MCP"
+            physical = local / live.CatalogConnection._amp_cache / logical.name
+            if cache_exists:
+                physical.parent.mkdir(parents=True)
+            target = root / logical.name if wrong_target else physical
+            mkdir, create = Path.mkdir, live.win32file.CreateFile
+
+            def make_directory(path, *args, **kwargs):
+                return mkdir(target if redirected and path == logical else path, *args, **kwargs)
+
+            def open_file(name, *args):
+                path = Path(name)
+                # lstat cannot see the directory; Windows can still open its logical name.
+                if redirected and path == logical and target.is_dir():
+                    name = str(target)
+                if redirected and path == logical.with_suffix(".initialized") and not path.exists():
+                    name = str(physical.with_suffix(".initialized"))
+                return create(name, *args)
+
+            with (patch.object(live.shell, "SHGetFolderPath", return_value=str(local)),
+                  patch.object(Path, "mkdir", make_directory), patch.object(live.win32file, "CreateFile", open_file),
+                  patch.object(live.ctypes.windll.kernel32, "GetCurrentPackageFamilyName", return_value=15700)):
+                yield project, source, logical, physical
+
+    def test_amp_profile_without_package_identity_reopens_the_physical_journal(self):
+        with self.profile_paths() as (project, source, logical, physical):
+            live.provision(live.state_path(), project, source)
+            self.assertFalse(logical.exists())
+            self.assertFalse(logical.with_suffix(".initialized").exists())
+            self.assertTrue(physical.with_suffix(".initialized").is_file())
+            lstat = Path.lstat
+
+            def observe_alias(path):
+                if visible_alias and path in (logical, logical.with_suffix(".initialized")):
+                    path = physical.with_name(path.name)
+                return lstat(path)
+
+            for visible_alias in (False, True):
+                with self.subTest(visible_alias=visible_alias), patch.object(Path, "lstat", observe_alias):
+                    app = live.open_live(project)
+                    try:
+                        self.assertEqual(app.adapter.connection.state, physical)
+                        self.assertEqual(app.journal.path, physical / "journal.sqlite3")
+                        self.assertEqual(app.journal.policy().daily, 0)
+                        self.assertEqual(app.adapter.connection.contract().account, "fixture-account")
+                    finally:
+                        app.close()
+
+    def test_default_reopen_refuses_two_observable_profiles_in_either_namespace(self):
+        with self.profile_paths(redirected=False) as (project, source, logical, physical):
+            for state, daily in ((logical, 21), (physical, 73)):
+                live.provision(state, project, source)
+                app = live.open_live(project, state=state)
+                try:
+                    app.journal.save_policy(replace(app.journal.policy(), daily=daily))
+                finally:
+                    app.close()
+            create = live.win32file.CreateFile
+
+            for redirected in (False, True):
+                def open_file(name, *args):
+                    if redirected and Path(name) in (logical, logical.with_suffix(".initialized")):
+                        name = str(physical.with_name(Path(name).name))
+                    return create(name, *args)
+
+                with self.subTest(redirected=redirected), patch.object(live.win32file, "CreateFile", open_file):
+                    with self.assertRaisesRegex(Fault, "PROFILE_CONFLICT"):
+                        live.open_live(project).close()
+
+    def test_default_reopen_refuses_an_orphaned_alternate_marker(self):
+        for redirected in (False, True):
+            with self.subTest(redirected=redirected), self.profile_paths(redirected=redirected) as paths:
+                project, source, logical, physical = paths
+                live.provision(logical, project, source)
+                alternate = (logical if redirected else physical).with_suffix(".initialized")
+                alternate.write_bytes(b"keep alternate marker")
+                with self.assertRaisesRegex(Fault, "PROFILE_CONFLICT"):
+                    live.open_live(project).close()
+                self.assertEqual(alternate.read_bytes(), b"keep alternate marker")
+
+    def test_setup_does_not_replace_existing_binding_or_contract_after_mkdir(self):
+        for leaf in ("binding.json", "contract.json"):
+            with self.subTest(leaf=leaf), self.profile_paths(redirected=False) as paths:
+                project, source, logical, _ = paths
+                mkdir = Path.mkdir
+
+                def replace_directory(path, *args, **kwargs):
+                    result = mkdir(path, *args, **kwargs)
+                    if path == logical:
+                        path.rmdir()
+                        mkdir(path)
+                        (path / leaf).write_bytes(b"existing file")
+                    return result
+
+                with patch.object(Path, "mkdir", replace_directory), self.assertRaises(FileExistsError):
+                    live.provision(logical, project, source)
+                self.assertEqual((logical / leaf).read_bytes(), b"existing file")
+                self.assertFalse((logical / "journal.sqlite3").exists())
+
+    def test_amp_reopen_requires_the_marker_adjacent_to_the_pinned_profile(self):
+        with self.profile_paths() as (project, source, logical, physical):
+            # Stage a valid journal at the physical name without needing default-path provisioning.
+            live.provision(physical, project, source)
+            marker = physical.with_suffix(".initialized")
+            marker.rename(logical.with_suffix(".initialized"))
+            with self.assertRaisesRegex(Fault, "UNSAFE_ROOT"):
+                live.open_live(project)
+            self.assertFalse(marker.exists())
+            self.assertTrue((physical / "journal.sqlite3").is_file())
+            self.assertTrue(logical.with_suffix(".initialized").is_file())
+
+    def test_default_profile_refuses_existing_state_or_marker_in_either_location(self):
+        for side in ("logical", "physical"):
+            for kind in ("directory", "marker"):
+                with self.subTest(side=side, kind=kind), self.profile_paths(redirected=False) as paths:
+                    project, source, logical, physical = paths
+                    taken = logical if side == "logical" else physical
+                    if kind == "directory":
+                        taken.mkdir()
+                        (taken / "untouched").write_bytes(b"existing state")
+                    else:
+                        taken = taken.with_suffix(".initialized")
+                        taken.write_bytes(b"existing marker")
+                    with self.assertRaisesRegex(Fault, "PROFILE_EXISTS"):
+                        live.provision(live.state_path(), project, source)
+                    self.assertEqual([path for path in (logical, logical.with_suffix(".initialized"),
+                                                       physical, physical.with_suffix(".initialized")) if path.exists()], [taken])
+                    kept = taken / "untouched" if kind == "directory" else taken
+                    self.assertEqual(kept.read_bytes(), b"existing state" if kind == "directory" else b"existing marker")
+                    self.assertEqual(list(project.iterdir()), [])
+
+    def test_default_profile_does_not_use_an_unexpected_redirect_target(self):
+        with self.profile_paths(wrong_target=True) as (project, source, logical, physical):
+            with self.assertRaises(OSError):
+                live.provision(live.state_path(), project, source)
+            self.assertEqual(list((project.parent / logical.name).iterdir()), [])
+            self.assertFalse(logical.with_suffix(".initialized").exists())
+            self.assertFalse(physical.with_suffix(".initialized").exists())
+            with self.assertRaisesRegex(Fault, "UNSAFE_ROOT"):
+                live.open_live(project)
+
+    def test_provision_does_not_probe_below_a_reparse_point_in_the_cache_path(self):
+        with self.profile_paths(redirected=False) as (project, source, logical, physical):
+            cache_root = logical.parent / live.CatalogConnection._amp_cache.parts[0]
+            create = live.win32file.CreateFile
+            info = live.win32file.GetFileInformationByHandle
+
+            def checked_open(name, *args):
+                self.assertNotIn(cache_root, Path(name).parents, "must not traverse an unpinned cache root")
+                return create(name, *args)
+
+            def reparse_info(handle):
+                row = info(handle)
+                if Path(live.win32file.GetFinalPathNameByHandle(handle, 0)[4:]) == cache_root:
+                    return (row[0] | live.REPARSE, *row[1:])
+                return row
+
+            with (patch.object(live.win32file, "CreateFile", checked_open),
+                  patch.object(live.win32file, "GetFileInformationByHandle", reparse_info),
+                  self.assertRaises(OSError)):
+                live.provision(live.state_path(), project, source)
+            self.assertFalse(logical.exists())
+            self.assertFalse(physical.exists())
+
+    def test_native_default_profile_ignores_unused_or_missing_amp_cache(self):
+        for cache_exists in (True, False):
+            with self.subTest(cache_exists=cache_exists), self.profile_paths(redirected=False, cache_exists=cache_exists) as paths:
+                project, source, logical, physical = paths
+                live.provision(live.state_path(), project, source)
+                app = live.open_live(project)
+                try:
+                    self.assertEqual(app.adapter.connection.state, logical)
+                    self.assertTrue(logical.with_suffix(".initialized").is_file())
+                    self.assertEqual(physical.parent.exists(), cache_exists)
+                    if cache_exists:
+                        self.assertEqual(list(physical.parent.iterdir()), [])
+                finally:
+                    app.close()
 
     def test_media_directory_collision_is_recoverable_before_provisioning(self):
         for name in ("inputs", "outputs"):
@@ -535,6 +1093,64 @@ class LiveProfile(unittest.TestCase):
         with self.assertRaises(Fault) as rejected:
             live.read_contract(canonical(original))
         self.assertEqual(rejected.exception.code, "UNVERIFIED_PROFILE")
+
+    def test_working_key_replacement_and_deletion_preserve_binding_on_reopen(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            live.provision_bytes(state, project, canonical(contract()))
+            app = live.open_live(project, state=state)
+            binding, journal = (state / "binding.json").read_bytes(), app.journal.identity
+            try:
+                connection = app.adapter.connection
+                connection.save_key("fixture-old")  # Legacy profile format still opens.
+                _, saved = connection.owner_status(app.journal)
+                result, replaced = connection.update_key(app.journal, saved["revision"], "fixture-new")
+                self.assertEqual((result, replaced["state"], connection.credential()), ("saved", "saved", "fixture-new"))
+                self.assertNotEqual(saved["revision"], replaced["revision"])
+                result, deleted = connection.update_key(app.journal, replaced["revision"], None)
+                self.assertEqual((result, deleted["state"]), ("deleted", "empty"))
+            finally:
+                app.close()
+            app = live.open_live(project, state=state)
+            try:
+                connection = app.adapter.connection
+                self.assertEqual(connection.owner_status(app.journal)[1], deleted)
+                with self.assertRaises(Fault) as missing:
+                    connection.credential()
+                self.assertEqual(missing.exception.code, "KEY_REQUIRED")
+                self.assertEqual((state / "binding.json").read_bytes(), binding)
+                self.assertEqual(app.journal.identity, journal)
+            finally:
+                app.close()
+
+    def test_first_post_write_and_owner_key_change_cannot_overlap(self):
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(1) as pool:
+            root = Path(folder)
+            project, state = root / "project", root / "state"
+            project.mkdir()
+            live.provision_bytes(state, project, canonical(contract()))
+            app = live.open_live(project, state=state)
+            try:
+                connection = app.adapter.connection
+                connection.save_key("fixture-original")
+                revision = connection.owner_status(app.journal)[1]["revision"]
+
+                @contextmanager
+                def first_write(*_, post_guard, **__):
+                    with post_guard():
+                        future = pool.submit(connection.update_key, app.journal, revision, "fixture-replacement")
+                        self.assertEqual(future.result(timeout=3)[0], "busy")
+                        self.assertEqual(connection.credential(), "fixture-original")
+                    yield None
+
+                transport = app.adapter.transport
+                with patch.object(transport, "_exchange", first_write):
+                    transport.request(Request("POST", ORIGIN, f"/queue/{MODEL}", b"{}"), timeout=1, post_guard=nullcontext)
+                self.assertEqual(connection.update_key(app.journal, revision, "fixture-replacement")[0], "saved")
+            finally:
+                app.close()
 
     def test_local_maps_cannot_define_catalog_exclusions(self):
         model = "krea2-gonzalomo-v4-snapshot"

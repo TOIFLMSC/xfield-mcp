@@ -55,7 +55,8 @@ class TLSRoutes(unittest.TestCase):
                 for ip in ("198.18.1.2", "192.168.1.2")]
 
     @contextmanager
-    def tls_route(self, *, trusted=True, peer_change=None, reply=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"):
+    def tls_route(self, *, trusted=True, peer_change=None, records=None,
+                  reply=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"):
         with tempfile.TemporaryDirectory() as folder:
             # An ephemeral certificate for synthetic tests only, never stored in the checkout.
             key = ec.generate_private_key(ec.SECP256R1())
@@ -120,7 +121,7 @@ class TLSRoutes(unittest.TestCase):
                         context.load_verify_locations(cadata=pem.decode("ascii"))
 
                 # DNS and the transparent route are synthetic; TLS and HTTP bytes run on real loopback sockets.
-                with (patch.object(socket, "getaddrinfo", return_value=self.dns_records()) as dns,
+                with (patch.object(socket, "getaddrinfo", return_value=records if records is not None else self.dns_records()) as dns,
                       patch.object(socket.socket, "connect", connect_local), patch.object(socket.socket, "getpeername", getpeer),
                       patch.object(ssl.SSLContext, "load_default_certs", load_trust)):
                     incoming = workers.submit(receive)
@@ -155,6 +156,53 @@ class TLSRoutes(unittest.TestCase):
             self.assertEqual(attempts, [self.endpoint])
             dns.assert_called_once()
 
+    def test_automatic_delivery_authenticates_name_over_pinned_fake_ip(self):
+        profile = SimpleNamespace(hosts=None)
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: https://outside.invalid/file\r\nContent-Length: 0\r\n\r\n"
+        with self.tls_route(records=self.dns_records()[:1], reply=redirect) as (incoming, names, attempts, dns):
+            client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+            adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=lambda: profile))
+            with closing(adapter.download(f"https://{HOST}/image/sample?ticket=fixture", timeout=self.tls_timeout)) as response:
+                self.assertEqual(response.status, 302)
+            wire = incoming.result(3)
+            self.assertTrue(wire.startswith(b"GET /image/sample?ticket=fixture HTTP/1.1\r\n"))
+            self.assertIn(f"\r\nHost: {HOST}:443\r\n".encode(), wire)
+            self.assertNotIn(b"authorization:", wire.lower())
+            self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
+            dns.assert_called_once_with(HOST, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+
+    def test_automatic_delivery_rejects_local_dns_records_before_tcp(self):
+        profile = SimpleNamespace(hosts=None)
+        client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+        adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=lambda: profile))
+        v4 = ("0.0.0.0", "127.0.0.1", "169.254.1.2", "192.168.1.2", "100.64.0.1", "224.0.0.1")
+        v6 = ("::1", "::ffff:127.0.0.1", "::192.168.1.2", "fc00::1", "fe80::1", "ff02::1",
+              "64:ff9b::7f00:1", "2002:7f00:1::1")
+        for family, address in [(socket.AF_INET, (ip, 443)) for ip in v4] + [(socket.AF_INET6, (ip, 443, 0, 0)) for ip in v6]:
+            # A public-looking first answer must not mask an unsafe second answer.
+            records = self.dns_records()[:1] + [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", address)]
+            with (self.subTest(address=address), patch.object(socket, "getaddrinfo", return_value=records) as dns,
+                  patch.object(socket.socket, "connect") as connect):
+                with self.assertRaisesRegex(Fault, "UNSAFE_DELIVERY"):
+                    adapter.download(f"https://{HOST}/image/sample", timeout=self.tls_timeout)
+                dns.assert_called_once()
+                connect.assert_not_called()
+
+    def test_automatic_delivery_rejects_invalid_authorities_before_dns(self):
+        profile = SimpleNamespace(hosts=None)
+        client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+        adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=lambda: profile))
+        urls = ("https://127.0.0.1/file", "https://127.1/file", "https://2130706433/file", "https://0177.0.0.1/file",
+                "https://0x7f.0x0.0x0.0x1/file", "https://[::ffff:127.0.0.1]/file", "https://localhost/file",
+                "https://local-name.localhost/file", "https://x%2einvalid/file", "https://bad-.invalid/file",
+                "https://relay.invalid:/file", "https://relay.invalid:444/file", "https://user@relay.invalid/file",
+                "https://relay.invalid/file#", "http://relay.invalid/file", "https://relay.invalid")
+        with patch.object(socket, "getaddrinfo", side_effect=AssertionError("must not resolve a rejected URL")) as dns:
+            for url in urls:
+                with self.subTest(url=url), self.assertRaisesRegex(Fault, "UNSAFE_DELIVERY"):
+                    adapter.download(url, timeout=self.tls_timeout)
+            dns.assert_not_called()
+
     def test_delivery_probe_authenticates_tls_without_http_or_key(self):
         with self.tls_route() as (incoming, names, attempts, dns):
             client = HTTPTransport(lambda: self.fail("probe must not read the key"), catalog_only=True)
@@ -188,15 +236,17 @@ class TLSRoutes(unittest.TestCase):
             dns.assert_called_once()
 
     def test_working_profile_rechecks_delivery_host_before_signed_get(self):
-        for failure_code in ("UNSAFE_DELIVERY", "UNVERIFIED_PROFILE", None):
-            with self.subTest(failure_code=failure_code), self.tls_route() as (incoming, names, attempts, dns):
+        cases = ((frozenset(), "UNSAFE_DELIVERY"), (None, "UNSAFE_DELIVERY"),
+                 ({HOST}, "UNVERIFIED_PROFILE"), ({HOST}, None))
+        for changed_hosts, failure_code in cases:
+            with self.subTest(hosts=changed_hosts, failure_code=failure_code), self.tls_route() as (incoming, names, attempts, dns):
                 reads = []
 
                 def contract():
                     reads.append(tuple(names))
                     if attempts and failure_code == "UNVERIFIED_PROFILE":
                         raise Fault(failure_code)
-                    return SimpleNamespace(hosts=() if attempts and failure_code else {HOST})
+                    return SimpleNamespace(hosts=changed_hosts if attempts else {HOST})
 
                 client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
                 adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=contract))
@@ -692,19 +742,20 @@ class LocalTransport(unittest.TestCase):
             pending = pool.submit(self.call, "submit", plan_id=plan["plan_id"])
             try:
                 self.assertTrue(ready.wait(5))
-                reply = self.remote._catalog("/models?kind=image")
-                row = next(item for item in reply.data["data"] if item["id"] == model)
-                row["pricing"]["request"] = "0.11"
-                self.remote.replies["GET", "/models?kind=image"] = reply
-                self.assertEqual(self.prepare(model, "new price")["state"], "PRICE_UNAVAILABLE")
+                self.remote.maps[model] = replace(self.remote.maps[model], rates=(("", "0.11"),))
+                self.assertEqual(self.prepare(model, "new price")["amount"], "0.11")
             finally:
                 resume.set()
             result = pending.result(timeout=5)
         self.assertFalse(any(method == "POST" for method, *_ in self.calls))
-        self.assertEqual(result["state"], "NOT_SENT")
-        self.assertEqual(self.call("submit", plan_id=plan["plan_id"]), result)
+        self.assertEqual((result["state"], result["plan_id"], result["amount"]), ("PRICE_CHANGED", plan["plan_id"], "0.11"))
         budget = self.app.journal.budget()
         self.assertEqual((budget["active"], budget["reserved"], budget["uncertain"]), (0, 0, 0))
+        self.assertTrue(self.consent.review(plan["plan_id"], lambda _: True))
+        self.assertEqual(self.call("submit", plan_id=plan["plan_id"])["state"], "PLAN_CHANGED")
+        self.assertFalse(any(method == "POST" for method, *_ in self.calls))
+        job = self.call("submit", plan_id=plan["plan_id"], fingerprint=result["fingerprint"])
+        self.assertEqual((job["state"], job["amount"], self.remote.count("POST")), ("ACCEPTED", "0.11", 1))
 
     def test_post_deadline_in_before_send_is_not_dispatched(self):
         plan = self.prepare("krea2-gonzalomo-v4-snapshot", "expired paid dispatch")
@@ -976,6 +1027,59 @@ finally:
         self.app = app
         app.adapter.transport.loopback_port = self.transport.loopback_port  # Python test seam only.
         return app
+
+    def test_automatic_delivery_needs_consent_but_not_a_configured_host(self):
+        profile = contract()
+        del profile["delivery_hosts"]
+        app = self.open_profile(profile)
+        app.adapter.connection.save_key(KEY)
+        app.journal.save_policy(replace(app.journal.policy(), enabled=True, daily=100, create=10, currency="USD", slots=2))
+        plan = self.prepare(LIVE_MODEL, "automatic result")
+        self.assertEqual(plan["state"], "PREPARED")
+        self.assertEqual(self.call("submit", plan_id=plan["plan_id"])["state"], "CONSENT_REQUIRED")
+        self.assertEqual(self.remote.count("POST"), 0)
+        app.owner_decision(plan["plan_id"], plan["fingerprint"], True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        self.assertEqual(job["state"], "ACCEPTED")
+        for expected in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
+            self.now += 2
+            self.assertEqual(self.call("status", job_id=job["job_id"])["state"], expected)
+        path = f"/image/{job['request_id']}?ticket=fixture%2Fencoded"
+        self.remote.result_url = "https://unlisted-delivery.invalid" + path
+        result = self.call("fetch", job_id=job["job_id"])
+        self.assertEqual(result["state"], "FETCHED", result)
+        self.assertEqual(self.calls[-1], ("GET", path, None, b""))
+        self.assertEqual(self.remote.count("POST"), 1)
+
+    def test_fetch_does_not_adopt_a_wider_profile_after_metadata(self):
+        app, _ = self.open_shared_profile()
+        plan = self.prepare(LIVE_MODEL, "switch policy during metadata")
+        app.owner_decision(plan["plan_id"], plan["fingerprint"], True)
+        job = self.call("submit", plan_id=plan["plan_id"])
+        for _ in range(3):
+            self.now += 2
+            self.call("status", job_id=job["job_id"])
+        rid = job["request_id"]
+        self.remote.result_url = f"https://unlisted-delivery.invalid/image/{rid}?ticket=synthetic"
+        path = f"/queue/{LIVE_MODEL}/requests/{rid}"
+        wider = contract()
+        wider["delivery_hosts"].append("unlisted-delivery.invalid")
+        source = self.root / "new-fixture.json"
+        source.write_bytes(canonical(wider))
+        original = self.remote.request
+
+        def change_during_read(request, **kwargs):
+            response = original(request, **kwargs)
+            if request.path == path:
+                app.adapter.connection.import_contract(source)
+            return response
+
+        with patch.object(self.remote, "request", side_effect=change_during_read):
+            result = self.call("fetch", job_id=job["job_id"])
+        self.assertEqual(result["state"], "UNSAFE_DELIVERY", result)
+        self.assertFalse(any(route.startswith("/image/") for _, route, _, _ in self.calls))
+        self.assertEqual(self.call("fetch", job_id=job["job_id"])["state"], "FETCHED")
+        self.assertEqual(self.remote.count("POST"), 1)
 
     def test_closed_nested_compositions_preserve_body_and_reject_foreign_fields_and_addresses(self):
         profile = contract()

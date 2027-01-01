@@ -21,7 +21,8 @@ import win32file
 
 from tests.manual_acceptance import loopback_only, until
 from tests.test_contract import QWEN, Rig
-from xfield_mcp import live, panel, server, tray
+from tests.test_live import MODEL, contract
+from xfield_mcp import live, panel, server, simulation, tray
 from xfield_mcp.adapter import Reply
 from xfield_mcp.common import Fault
 
@@ -49,7 +50,9 @@ def channel(server, *, raw_socket=False, authorize=True):
         def send(verb, **fields):
             raw = json.dumps(dict(type=verb, **fields)).encode()
             mask = bytes(4)
-            length = bytes([128 + len(raw)]) if len(raw) < 126 else b"\xfe" + struct.pack("!H", len(raw))
+            size = len(raw)
+            length = (bytes([128 + size]) if size < 126 else b"\xfe" + struct.pack("!H", size)
+                      if size <= 65535 else b"\xff" + struct.pack("!Q", size))
             sock.sendall(b"\x81" + length + mask + raw)
 
         if authorize:
@@ -600,7 +603,309 @@ print(result)
                     self.assertEqual(sent, [("GET", f"/models?kind={kind}") for kind in ("image", "video")[:count]])
 
 
+class OwnerConnection(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.project, self.state = root / "project", root / "state"
+        self.project.mkdir()
+        self.enterContext(patch.object(live, "state_path", return_value=self.state))
+        self.enterContext(patch.object(live.HTTPTransport, "request", side_effect=AssertionError("no provider I/O")))
+
+    def test_setup_opens_the_working_connection_without_a_file_or_stdio(self):
+        def visit(web, stop, run):
+            self.assertIsNone(run)
+            with channel(web, authorize=False) as (send, recv):
+                send("view")
+                self.assertEqual(recv()["type"], "access_denied")
+            with channel(web) as (send, recv):
+                send("view")
+                view = recv()
+                self.assertNotIn("profile_action", view)
+                self.assertEqual(view["connection"]["state"], "empty")
+                self.assertFalse(view["policy"]["enabled"])
+                self.assertEqual(view["policy"]["daily"], 0)
+                send("import_profile", action=view["model_action"], content=json.dumps(contract()))
+                self.assertEqual(recv()["state"], "INVALID_PANEL_REQUEST")
+
+        with (patch.object(tray, "run_tray", side_effect=visit), patch.object(server, "run_stdio") as stdio,
+              patch.object(live, "CatalogConnection") as standalone, patch.dict(sys.modules, {"tkinter": None})):
+            server.setup(self.project)
+        stdio.assert_not_called()
+        standalone.assert_not_called()
+        app = live.open_live(self.project)
+        self.addCleanup(app.close)
+        self.assertFalse(app.journal.policy().enabled)
+        self.assertEqual(app.call("list_models", {"kind": "image"})["state"], "KEY_REQUIRED")
+
+    def test_model_changes_revoke_consent_and_reject_stale_tabs(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        app = live.open_manual(self.project)
+        self.addCleanup(app.close)
+        second_app = live.open_live(self.project)
+        self.addCleanup(second_app.close)
+        key = "owner-only-synthetic-secret"
+        with (app.journal.attempt_lease() as owner, panel.Panel(app) as web, panel.Panel(second_app) as second, channel(web) as (send, recv),
+              channel(second) as (other, receive)):
+            send("view")
+            first = recv()
+            self.assertEqual(first["connection"]["state"], "empty")
+            self.assertNotIn(str(self.project), json.dumps(first))
+            other("view")
+            stale = receive()
+            empty = stale["connection"]["revision"]
+            send("save_key", revision=empty, key=key)
+            saved = recv()
+            self.assertEqual((saved["type"], saved["state"], saved["connection"]["state"]), ("connection", "saved", "saved"))
+            self.assertNotIn(key, json.dumps(saved))
+            other("delete_key", revision=empty)
+            self.assertEqual(receive()["state"], "changed")
+            other("set_model", action=stale["model_action"], model_id=model, enabled=False)
+            self.assertEqual(receive()["type"], "error")
+            send("view")
+            view = recv()
+            send("save_policy", action=view["policy_action"], values={"enabled": True, "daily": 100, "slots": 2})
+            self.assertEqual(recv()["state"], "POLICY_SAVED")
+            with app.journal.transaction() as db:
+                db.execute("INSERT INTO waiting(plan_id,owner,model,amount,currency,expires_at,revision,op_key,generation) "
+                           "VALUES(?,?,?,?,?,?,?,?,?)", ("a" * 32, owner, "model", "0.10", "USD", 2**32,
+                                                        view["policy"]["revision"] + 1, "op", 0))
+            send("view")
+            view = recv()
+            self.assertEqual(view["type"], "view", view)
+            self.assertEqual(len(view["waiting"]), 1)
+            self.assertTrue(view["policy"]["enabled"])
+            self.assertIn(model, view["enabled_models"])
+            action = view["model_action"]
+            other("view")
+            second_action = receive()["model_action"]
+            send("set_model", action=action, model_id=model, enabled=False)
+            self.assertEqual(recv(), dict(type="receipt", state="MODEL_UPDATED"))
+            other("set_model", action=second_action, model_id=model, enabled=True)
+            self.assertEqual(receive()["type"], "error")
+            send("view")
+            view = recv()
+            self.assertNotIn(model, view["enabled_models"])
+            self.assertTrue(view["policy"]["enabled"])
+            self.assertEqual(view["effective_slots"], 2)
+            self.assertEqual(view["waiting"], [])
+            self.assertNotEqual(view["connection"]["revision"], saved["connection"]["revision"])
+            self.assertEqual(view["connection"]["key_version"], saved["connection"]["key_version"])
+            send("delete_key", revision=view["connection"]["revision"])
+            deleted = recv()
+            self.assertEqual((deleted["state"], deleted["connection"]["state"]), ("deleted", "empty"))
+            self.assertNotEqual(deleted["connection"]["key_version"], saved["connection"]["key_version"])
+            self.assertNotEqual(deleted["connection"]["revision"], empty)
+        self.assertEqual(app.call("list_models", {"kind": "image"})["state"], "KEY_REQUIRED")
+        self.assertFalse(self.state.with_name("state.catalog.dpapi").exists())
+
+    def test_missing_or_invalid_contract_keeps_recovery_open_but_blocks_submit(self):
+        profile = contract()
+        raw = json.dumps(profile)
+        live.provision_bytes(self.state, self.project, raw.encode())
+        app = live.open_live(self.project)
+        self.addCleanup(app.close)
+        app.adapter.connection.save_key("fixture-profile-recovery")
+        target = self.state / "contract.json"
+        binding, journal = (self.state / "binding.json").read_bytes(), app.journal.identity
+        row = dict(id=MODEL, input_schema=profile["maps"][MODEL]["schema"], pricing=dict(
+            currency="USD", unit="request", rates={"": "0.10"}, expires_at=profile["access_until"]))
+
+        with panel.Panel(app) as web, channel(web) as (send, recv):
+            for damage in (None, b"invalid contract fixture"):
+                with self.subTest(damage=damage):
+                    target.write_bytes(raw.encode())
+                    app.journal.save_policy(replace(app.journal.policy(), enabled=True, daily=100, create=100,
+                                                    currency="USD", slots=2))
+                    with patch.object(live.HTTPTransport, "request", return_value=Reply(200, {"data": [row]})):
+                        plan = app.call("prepare", dict(model_id=MODEL, operation="image.generate", prompt="Fixture",
+                                                        references=[], parameters={}, ceiling="1.00", currency="USD"))
+                    self.assertEqual(plan["state"], "PREPARED", plan)
+                    pid = plan["plan_id"]
+                    app.owner_decision(pid, plan["fingerprint"], True)
+                    if damage is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(damage)
+                    send("view")
+                    view = recv()
+                    self.assertEqual(view["type"], "view", view)
+                    self.assertEqual(view["profile_error"], "UNVERIFIED_PROFILE")
+                    self.assertEqual(view["effective_slots"], 0)
+                    self.assertEqual([item["plan_id"] for item in view["waiting"]], [pid])
+                    queue = app.call("list_jobs", {})
+                    self.assertEqual((queue["state"], queue["profile_error"], queue["effective_slots"]),
+                                     ("JOBS", "UNVERIFIED_PROFILE", 0))
+                    self.assertEqual(app.call("submit", {"plan_id": pid})["state"], "PLAN_CHANGED")
+                    self.assertNotIn("model_action", view)
+                    send("import_profile", action="stale", content=raw)
+                    self.assertEqual(recv()["state"], "INVALID_PANEL_REQUEST")
+                    self.assertEqual(app.call("list_jobs", {})["effective_slots"], 0)
+                    self.assertEqual((self.state / "binding.json").read_bytes(), binding)
+                    self.assertEqual(app.journal.identity, journal)
+
+    def test_broken_connection_requires_current_revision_for_repair(self):
+        live.provision_bytes(self.state, self.project, json.dumps(contract()).encode())
+        app = live.open_live(self.project)
+        self.addCleanup(app.close)
+        target = self.state / "key.dpapi"
+        with panel.Panel(app) as web, channel(web) as (send, recv):
+            for verb, outcome, state in (("save_key", "saved", "saved"), ("delete_key", "deleted", "empty")):
+                with self.subTest(verb=verb):
+                    damaged = b"first damaged fixture"
+                    target.write_bytes(damaged)
+                    send("view")
+                    broken = recv()["connection"]
+                    self.assertEqual(broken["state"], "broken")
+                    self.assertEqual(app.call("list_models", {"kind": "image"})["state"], "KEY_REQUIRED")
+                    target.write_bytes(b"second damaged fixture")
+                    fields = {"key": "fixture-replacement"} if verb == "save_key" else {}
+                    send(verb, revision=broken["revision"], **fields)
+                    changed = recv()
+                    self.assertEqual((changed["type"], changed["state"], changed["connection"]["state"]),
+                                     ("connection", "changed", "broken"))
+                    send(verb, revision=changed["connection"]["revision"], **fields)
+                    result = recv()
+                    self.assertEqual((result["type"], result["state"], result["connection"]["state"]),
+                                     ("connection", outcome, state))
+
+    def test_unavailable_live_key_storage_refuses_both_mutations(self):
+        live.provision_bytes(self.state, self.project, json.dumps(contract()).encode())
+        app = live.open_live(self.project)
+        self.addCleanup(app.close)
+        target = self.state / "key.dpapi"
+        target.mkdir()  # The exact key path cannot be opened as an ordinary pinned file.
+        revision = app.journal.policy().revision
+        with panel.Panel(app) as web, channel(web) as (send, recv):
+            send("view")
+            status = recv()["connection"]
+            self.assertEqual(status["state"], "unavailable")
+            for verb, fields in (("save_key", {"key": "fixture-replacement"}), ("delete_key", {})):
+                send(verb, revision=status["revision"], **fields)
+                self.assertEqual(recv(), dict(type="connection", state="error", connection=status))
+        self.assertTrue(target.is_dir())
+        self.assertEqual(app.journal.policy().revision, revision)
+
+    def test_large_frames_are_rejected_even_on_first_launch(self):
+        app = live.open_manual(self.project)
+        self.addCleanup(app.close)
+        with panel.Panel(app) as web, channel(web, raw_socket=True) as (send, recv, sock):
+            send("view", extra="x" * 70000)
+            self.assertEqual(sock.recv(4), b"\x88\x02\x03\xea")
+        with panel.Panel(app) as web, channel(web, raw_socket=True) as (_, _, sock):
+            sock.sendall(b"\x81\xff" + struct.pack("!Q", 2**60))
+            self.assertEqual(sock.recv(4), b"\x88\x02\x03\xea")
+
+    def test_disabled_model_remains_selectable_but_unknown_and_preview_models_do_not(self):
+        app = live.open_manual(self.project)
+        self.addCleanup(app.close)
+        app.adapter.connection.save_key("synthetic-owner-credential")
+        transport = simulation.SyntheticTransport(None)
+        model = "krea2-gonzalomo-v4-snapshot"
+        transport.maps["future-model"] = transport.maps[model]
+        with (patch("xfield_mcp.transport.HTTPTransport", return_value=transport),
+              panel.Panel(app) as web, channel(web) as (send, recv)):
+            send("view")
+            send_action = recv()["model_action"]
+            send("set_model", action=send_action, model_id=model, enabled=False)
+            self.assertEqual(recv()["state"], "MODEL_UPDATED")
+            send("catalog")
+            self.assertEqual(recv()["state"], "pending")
+            result = catalog_result(send, recv)
+            rows = {m["id"]: m for group in result["catalogs"] for m in group["models"]}
+            self.assertEqual(sum(m["selectable"] for m in rows.values()), 9)
+            self.assertTrue(rows[model]["selectable"])
+            self.assertFalse(rows[model]["enabled"])
+            self.assertTrue(rows["qwen-image-edit-2511-nsfw"]["enabled"])
+            for name in ("future-model", "minimax-h3-character-swap"):
+                self.assertFalse(rows[name]["selectable"])
+                self.assertTrue(rows[name]["reason"])
+                send("view")
+                send("set_model", action=recv()["model_action"], model_id=name, enabled=True)
+                self.assertEqual(recv()["type"], "error")
+
+    def test_bad_live_verb_does_not_close_the_channel(self):
+        live.provision_bytes(self.state, self.project, json.dumps(contract()).encode())
+        app = live.open_live(self.project)
+        self.addCleanup(app.close)
+        with panel.Panel(app) as web, channel(web) as (send, recv):
+            send(["view"])
+            self.assertEqual(recv()["state"], "INVALID_PANEL_REQUEST")
+            send("view")
+            self.assertEqual(recv()["type"], "view")
+
+
 class SessionAccess(Rig, unittest.TestCase):
+    def test_changed_quote_is_visible_before_renewing_consent(self):
+        plan = self.prepare(QWEN, references=["blue.png"], ceiling="0.10")
+        with panel.Panel(self.app) as instance, channel(instance) as (send, receive):
+            self.approve(plan)
+            self.transport.maps[QWEN] = replace(self.transport.maps[QWEN], rates=(("", "0.11"),))
+            self.assertEqual(self.submit(plan)["state"], "PRICE_CHANGED")
+            send("view")
+            row, = receive()["plans"]
+            send("review", plan_id=plan["plan_id"])
+            review = receive()
+            for entry in (row, review):
+                self.assertEqual((entry["previous_amount"], entry["amount"]), ("0.10", "0.11"))
+            self.assertEqual(review["blocked"], "PRICE_LIMIT")
+            self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_job_controls_lookup_receipt_and_verified_output(self):
+        job = self.complete(self.prepare())
+        with panel.Panel(self.app) as instance, channel(instance) as (send, receive):
+            def inspect():
+                send("inspect_job", job_id=job["job_id"])
+                response = receive()
+                self.assertEqual(response["type"], "job")
+                self.assertEqual(response["request_id"], job["request_id"])
+                return response
+
+            details = inspect()
+            self.assertIn("fetch", details["commands"])
+            self.assertNotIn("open", details["commands"])
+            send("job_action", action=details["action"], command="submit")
+            self.assertEqual(receive()["type"], "error")
+            send("job_action", action=inspect()["action"], command="fetch")
+            self.assertEqual(receive()["state"], "FETCHED")
+            token = inspect()["action"]
+            send("job_action", action=token, command="charge", value="0,17")
+            self.assertEqual(receive()["state"], "CHARGE_SAVED")
+            send("job_action", action=token, command="charge", value="0,18")
+            self.assertEqual(receive()["state"], "STALE_ACTION")
+            current = inspect()
+            self.assertEqual(current["charged_units"], 17)
+            self.assertNotIn("charge", current["commands"])
+            self.assertIn("open", current["commands"])
+            with patch("os.startfile") as launch:
+                send("job_action", action=current["action"], command="open")
+                self.assertEqual(receive()["state"], "OPENED")
+                self.assertEqual(launch.call_args.args[0].parent, self.root / "outputs")
+                launch.call_args.args[0].write_bytes(b"not an image")
+                send("job_action", action=inspect()["action"], command="open")
+                self.assertEqual(receive()["type"], "error")
+                self.assertEqual(launch.call_count, 1)
+            self.assertEqual(self.transport.count("POST"), 1)
+
+    def test_job_controls_are_bound_to_current_tab_and_job(self):
+        plan = self.prepare()
+        self.approve(plan)
+        job = self.submit(plan)
+        with panel.Panel(self.app) as instance, channel(instance) as (send, receive), channel(instance) as (other, read):
+            send("inspect_job", job_id=job["job_id"])
+            details = receive()
+            self.assertIn("cancel", details["commands"])
+            other("job_action", action=details["action"], command="cancel")
+            self.assertEqual(read()["state"], "STALE_ACTION")
+            self.now += 2
+            self.assertEqual(self.observe(job)["state"], "IN_QUEUE")
+            send("job_action", action=details["action"], command="cancel")
+            self.assertEqual(receive()["state"], "STALE_ACTION")
+            send("inspect_job", job_id=job["job_id"])
+            send("job_action", action=receive()["action"], command="cancel")
+            self.assertEqual(receive()["state"], "CANCEL_REQUESTED")
+            send("inspect_job", job_id=job["job_id"])
+            self.assertNotIn("cancel", receive()["commands"])
+
     def test_http_reply_is_not_a_catalog_success_or_a_connection_failure(self):
         profile = SimpleNamespace(maps={}, allowed=set(), hosts=frozenset())
         connection = SimpleNamespace(check_ready=lambda: (profile, "A"), credential=lambda: "fixture-only")
@@ -614,6 +919,20 @@ class SessionAccess(Rig, unittest.TestCase):
                 result = catalog_result(send, receive)
                 self.assertEqual([c["state"] for c in result["catalogs"]], ["error", "error"])
                 self.assertIs(result.get("api_responded"), True)
+
+    def test_direct_results_do_not_need_a_delivery_probe_to_read_catalogs(self):
+        profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps), hosts=None)
+        connection = SimpleNamespace(check_ready=lambda: (profile, "A"), credential=lambda: "fixture-only")
+        client = SimpleNamespace(request=self.transport.request)
+        with (patch.object(self.app.adapter, "connection", connection),
+              patch("xfield_mcp.transport.HTTPTransport", return_value=client), panel.Panel(self.app) as instance,
+              channel(instance) as (send, receive)):
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            result = catalog_result(send, receive)
+            self.assertEqual(result["state"], "ready")
+            self.assertEqual([group["state"] for group in result["catalogs"]], ["ok", "ok"])
+            self.assertEqual(result["delivery"], [])
 
     def test_only_profile_hosts_are_probed_and_results_are_private(self):
         profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps),
@@ -881,28 +1200,91 @@ class SessionAccess(Rig, unittest.TestCase):
                     self.assertEqual((terminal["details"], terminal["references"], terminal["result"]),
                                      (selected["details"], selected["references"], None))
 
-    def test_policy_patch_keeps_unedited_fields_and_rejects_unknown_fields(self):
-        with panel.Panel(self.app) as server, channel(server) as (send, recv):
+    def test_pausing_or_reenabling_an_old_profile_preserves_operation_caps(self):
+        journal = self.app.journal
+        journal.save_policy(replace(journal.policy(), daily=500, create=100, edit=0, video=0))
+        journal.update_connection(journal.policy().revision, lambda: None)
+        with panel.Panel(self.app) as web, channel(web) as (send, recv):
+            for patch_values in ({"enabled": True}, {"paused": True}, {"daily": 0, "enabled": False}):
+                send("view")
+                send("save_policy", action=recv()["policy_action"], values=patch_values)
+                self.assertEqual(recv()["state"], "POLICY_SAVED")
+                saved = journal.policy()
+                self.assertEqual((saved.create, saved.edit, saved.video), (100, 0, 0))
+
+    def test_equal_amounts_are_not_consent_to_a_shared_budget(self):
+        journal = self.app.journal
+        journal.save_policy(replace(journal.policy(), daily=500, create=100, edit=100, video=100))
+        with panel.Panel(self.app) as web, channel(web) as (send, recv):
+            for daily in (100, 500):
+                send("view")
+                send("save_policy", action=recv()["policy_action"], values={"daily": daily})
+                self.assertEqual(recv()["state"], "POLICY_SAVED")
+                saved = journal.policy()
+                self.assertEqual((saved.daily, saved.create, saved.edit, saved.video), (daily, 100, 100, 100))
+            send("view")
+            send("save_policy", action=recv()["policy_action"], values={"daily": 100}, shared_budget=True)
+            self.assertEqual(recv()["state"], "POLICY_SAVED")
+            journal.update_connection(journal.policy().revision, lambda: None)
+            send("view")
+            send("save_policy", action=recv()["policy_action"], values={"daily": 500})
+            self.assertEqual(recv()["state"], "POLICY_SAVED")
+            self.assertEqual(journal.policy().video, 500)
+
+    def test_prior_currency_can_be_paused_and_disabled_without_converting_history(self):
+        journal = self.app.journal
+        self.complete(self.prepare())
+        with journal.transaction() as db:
+            db.execute("UPDATE settings SET currency='EUR'")
+            db.execute("UPDATE jobs SET currency='EUR'")
+        with panel.Panel(self.app) as web, channel(web) as (send, recv):
+            for values in ({"paused": True}, {"daily": 0, "enabled": False}):
+                send("view")
+                send("save_policy", action=recv()["policy_action"], values=values)
+                self.assertEqual(recv()["state"], "POLICY_SAVED")
+                self.assertEqual(journal.policy().currency, "EUR")
+                self.assertFalse(journal.policy().enabled)
+
+    def test_receipt_cannot_change_reservations_during_a_live_write(self):
+        job = self.complete(self.prepare())
+        with panel.Panel(self.app) as web, channel(web) as (send, recv):
+            send("inspect_job", job_id=job["job_id"])
+            token = recv()["action"]
+            connection = SimpleNamespace(owner_guard=lambda: live._profile_lock(self.root))
+            with patch.object(self.app.adapter, "connection", connection), live._profile_lock(self.root):
+                send("job_action", action=token, command="charge", value="0.70")
+                self.assertEqual(recv()["state"], "PROFILE_BUSY")
+            self.assertIsNone(self.app.journal.get(job["job_id"])["charged_units"])
+
+    def test_policy_patch_derives_legacy_fields_and_rejects_old_tab_and_fields(self):
+        self.app.journal.save_policy(replace(self.app.journal.policy(), wait=30, video=70))
+        with panel.Panel(self.app) as server, channel(server) as (send, recv), channel(server) as (old, old_recv):
+            old("view")
+            stale = old_recv()
             send("view")
             view = recv()
-            send("save_policy", values={"edit": 501}, action=view["policy_action"])
+            send("save_policy", values={"daily": 501}, action=view["policy_action"], shared_budget=True)
             self.assertEqual(recv()["state"], "POLICY_SAVED")
+            old("save_policy", values={"daily": 502}, action=stale["policy_action"])
+            self.assertEqual(old_recv()["state"], "POLICY_CONFLICT")
             send("view")
             saved = recv()
-            self.assertEqual(saved["policy"], view["policy"] | {"edit": 501, "revision": view["policy"]["revision"] + 1})
-            send("save_policy", values={"revision": 4}, action=saved["policy_action"])
+            self.assertEqual(saved["policy"], view["policy"] | dict(daily=501, create=501, edit=501, video=501,
+                                                                    shared_budget=True, separate_limits=False,
+                                                                    wait=600, currency="USD", revision=view["policy"]["revision"] + 1))
+            send("save_policy", values={"edit": 4}, action=saved["policy_action"])
             self.assertEqual(recv()["state"], "STALE_ACTION")
 
     def test_tray_launch_failure_revokes_only_the_failed_opening(self):
         stop, launches, stderr = Event(), [], StringIO()
 
         def menu(_, actions, ready):
-            ready.put(0)  # Keep Tk real; this test does not use the desktop tray.
+            ready.put(0)  # No interactive desktop is required to drive the tray loop.
             for command in (1, 1, 3):
                 actions.put(command)
             if not stop.wait(5):
                 stop.set()
-                raise AssertionError("Tk did not complete the test menu commands")
+                raise AssertionError("Tray did not complete the test menu commands")
 
         def startfile(url):
             launches.append(url)
@@ -910,20 +1292,36 @@ class SessionAccess(Rig, unittest.TestCase):
                 raise OSError(2, "fake shell failure", url)
 
         with (panel.Panel(self.app) as server, patch.object(tray, "_menu", menu),
-              patch.object(tray.os, "startfile", startfile), patch("tkinter.messagebox.showerror") as error,
+              patch.object(tray.os, "startfile", startfile), patch.dict(sys.modules, {"tkinter": None}),
               redirect_stderr(stderr)):
             unrelated = server.open_url()
             tray.run_tray(server, stop, Future())
-            self.assertTrue(not stderr.getvalue(), "Tk wrote unsafe callback diagnostics")
-            error.assert_called_once()
-            message = " ".join(error.call_args.args)
-            self.assertTrue("Не удалось открыть" in message and "http" not in message and "fake shell" not in message)
+            self.assertEqual(stderr.getvalue(), "")
             self.assertEqual(len(launches), 2)
             self.assertTrue(launches[0] != launches[1])
             for url, expected in zip([*launches, unrelated], ("access_denied", "ready", "ready")):
                 with channel(server, authorize=False) as (send, recv):
                     send("open", token=urlsplit(url).fragment.removeprefix("open="))
                     self.assertEqual(recv()["type"], expected)
+
+    def test_tray_releases_native_loop_when_stdio_ends(self):
+        ended, stop, run = Event(), Event(), Future()
+
+        def menu(_, actions, ready):
+            ready.put(42)
+            run.set_result(None)
+            self.assertTrue(ended.wait(2))
+
+        def post(hwnd, command, *_):
+            self.assertEqual(hwnd, 42)
+            if command == tray.win32con.WM_CLOSE:
+                ended.set()
+
+        with (patch.object(tray, "_menu", menu), patch.object(tray.win32gui, "IsWindow", return_value=True),
+              patch.object(tray.win32gui, "PostMessage", side_effect=post), patch.dict(sys.modules, {"tkinter": None})):
+            tray.run_tray(SimpleNamespace(session="fixture"), stop, run)
+        self.assertTrue(stop.is_set())
+        self.assertTrue(ended.is_set())
 
     def test_open_url_is_one_use_and_resume_survives_idle(self):
         with patch.object(panel, "CHANNEL_TIMEOUT", SHORT_TIMEOUT), panel.Panel(self.app) as server:

@@ -367,6 +367,40 @@ class Stdio(unittest.TestCase):
             response = await self.call(client, "status", job_id=job["job_id"])
             self.assertEqual(response["state"], state, response)
 
+    def test_stdio_exposes_profile_recovery_without_available_slots(self):
+        async def scenario():
+            async with self.client("damaged-profile") as mcp:
+                queue = (await mcp.call_tool("list_jobs", {})).structured_content
+                self.assertEqual(queue["mode"], "live")  # Synthetic connection, no network.
+                self.assertEqual((queue["state"], queue["profile_error"], queue["effective_slots"]),
+                                 ("JOBS", "UNVERIFIED_PROFILE", 0))
+
+        run_stdio(scenario)
+
+    def test_stdio_reprice_preserves_plan_but_requires_current_fingerprint(self):
+        async def scenario():
+            async with self.client("reprice") as mcp:
+                schema = next(t.input_schema for t in (await mcp.list_tools()).tools if t.name == "prepare")
+                self.assertNotIn("currency", schema["required"])
+                self.assertNotIn("ceiling", schema["required"])
+                plan = await self.call(mcp, "prepare", model_id=KREA, operation="image.generate", prompt="synthetic",
+                                       parameters={}, references=[])
+                self.assertEqual((plan["state"], plan["amount"], plan["currency"], plan["ceiling"]),
+                                 ("PREPARED", "0.10", "USD", None))
+                args = {"plan_id": plan["plan_id"]}
+                changed = await self.call(mcp, "submit", **args)
+                self.assertEqual((changed["state"], changed["plan_id"], changed["amount"]), ("PRICE_CHANGED", plan["plan_id"], "0.11"))
+                self.assertEqual(self.transport.count("POST"), 0)
+                review = (await self.call(mcp, "list_jobs", **args))["review"]
+                self.assertEqual((review["state"], review["fingerprint"]), ("CONSENT_REQUIRED", changed["fingerprint"]))
+                self.assertEqual((await self.call(mcp, "list_jobs", **args))["review"]["state"], "CONFIRMED")
+                self.assertEqual((await self.call(mcp, "submit", **args, fingerprint=plan["fingerprint"]))["state"], "PLAN_CHANGED")
+                self.assertEqual(self.transport.count("POST"), 0)
+                job = await self.call(mcp, "submit", **args, fingerprint=changed["fingerprint"])
+                self.assertEqual((job["state"], job["amount"], self.transport.count("POST")), ("ACCEPTED", "0.11", 1))
+
+        run_stdio(scenario)
+
     def test_stdio_keeps_catalog_only_parameters_out_of_prepare(self):
         async def scenario():
             async with self.client("refuse") as mcp:

@@ -1,9 +1,7 @@
 """Native per-process Windows entry point for one-use panel links."""
 import os
-import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
-from tkinter import messagebox
 
 import win32api
 import win32con
@@ -72,26 +70,18 @@ def _menu(title, actions, ready):
             win32gui.UnregisterClass(cls.lpszClassName, instance)
 
 
-def open_panel(panel, *, parent=None):
+def open_panel(panel):
     url = panel.open_url()
     try:
         os.startfile(url)
     except OSError:
         panel.discard_open_url(url)
-    else:
-        return
-    # Show the dialog outside the handler so a Tk error cannot chain the URL-bearing exception.
-    messagebox.showerror("XField Manual", "Не удалось открыть панель в браузере. Проверьте браузер по умолчанию и повторите попытку.",
-                         parent=parent)
 
 
 def run_tray(panel, stop, run):
-    root = tk.Tk()
-    root.withdraw()
     title = f"XField Manual · {panel.session}"
     ready, actions = SimpleQueue(), SimpleQueue()
 
-    # Tk's Tcl message pump cannot dispatch a pywin32 Python WNDPROC safely.
     with ThreadPoolExecutor(1, thread_name_prefix="xfield-tray") as worker:
         menu = worker.submit(_menu, title, actions, ready)
         hwnd = ready.get(timeout=5)
@@ -101,32 +91,19 @@ def run_tray(panel, stop, run):
                 return
 
             if run is None:
-                open_panel(panel, parent=root)
-
-            def check():
-                if (run is not None and run.done()) or stop.is_set() or menu.done():
-                    root.destroy()
-                    return
-                root.after(100, check)
-                while True:
-                    try:
-                        choice = actions.get_nowait()
-                    except Empty:
-                        return
-                    if choice == 1:
-                        open_panel(panel, parent=root)
-                    elif choice == 3:
-                        stop.set()
-                        return
-
-            root.after(50, check)
-            root.mainloop()
+                open_panel(panel)
+            while not (stop.is_set() or menu.done() or run is not None and run.done()):
+                try:
+                    choice = actions.get(timeout=0.1)
+                except Empty:
+                    continue
+                if choice == 1:
+                    open_panel(panel)
+                elif choice == 3:
+                    break
         finally:
+            stop.set()
             if hwnd and win32gui.IsWindow(hwnd):
                 win32gui.PostMessage(hwnd, win32con.WM_CANCELMODE, 0, 0)
                 win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-            try:
-                root.destroy()
-            except tk.TclError:
-                pass
         menu.result()

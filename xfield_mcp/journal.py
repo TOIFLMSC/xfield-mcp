@@ -11,7 +11,7 @@ import win32file
 
 from .common import Fault, canonical
 from .files import pinned, pinned_directory
-from .policy import ACCOUNT_MAX, MAX_UNITS, Policy, money_units
+from .policy import ACCOUNT_MAX, MAX_UNITS, Policy, check_ceiling, money_units
 
 TERMINAL = ("COMPLETED", "CANCELLED", "FAILED", "CHECK_INPUT", "CHECK_ACCESS", "CHECK_BALANCE", "PLAN_EXPIRED",
             "POLICY_CHANGED", "NOT_SENT")
@@ -65,7 +65,7 @@ class Journal:
                 db.execute("INSERT INTO meta VALUES (?,?,?,?,?,?,?,0)", (context, *identity, *witness_identity))
                 db.execute("INSERT INTO guard.witness VALUES (?,0)", (context,))
                 policy.validate()
-                db.execute("INSERT INTO settings VALUES (?,?,?,?,?,?,?,?,?,?)", astuple(policy))
+                Journal._insert_policy(db, policy)
 
     def __init__(self, path, context, now):
         self.path, self.context, self.now = path, context, now
@@ -184,6 +184,7 @@ class Journal:
             policy, stamp = self._policy(db), self.now()
             self._check_plan(policy, plan, stamp)
             self._check_generation(db, plan)
+            check_ceiling(plan.amount, plan.ceiling)
             units = money_units(plan.amount)
             policy.check(plan.operation, units, plan.currency)
             if self._budget(db, policy, stamp)["available"] < units:
@@ -192,8 +193,19 @@ class Journal:
                           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(plan_id) DO NOTHING""",
                        (plan.plan_id, owner, plan.model_id, plan.amount, plan.currency, plan.expires_at,
                         plan.policy_revision, plan.op_key, plan.generation))
-            row = db.execute("SELECT owner,reason FROM waiting WHERE plan_id=?", (plan.plan_id,)).fetchone()
-            return row["owner"] == owner and row["reason"] != "REVOKED"
+            row = db.execute("SELECT owner,reason,amount,expires_at FROM waiting WHERE plan_id=?", (plan.plan_id,)).fetchone()
+            return (row["owner"] == owner and row["reason"] in WAITING_STATES
+                    and (row["amount"], row["expires_at"]) == (plan.amount, plan.expires_at))
+
+    def clear_consent_for_reprice(self, old, replacement, owner):
+        with self.transaction() as db:
+            self._check_plan(self._policy(db), replacement, self.now())
+            self._check_generation(db, replacement)
+            if not db.execute("""DELETE FROM waiting WHERE plan_id=? AND owner=? AND reason<>'REVOKED'
+                                AND revision=? AND op_key=? AND generation=? AND amount=? AND expires_at=?""",
+                              (old.plan_id, owner, old.policy_revision, old.op_key, old.generation,
+                               old.amount, old.expires_at)).rowcount:
+                raise Fault("CONSENT_REVOKED")
 
     def check_refusal(self, plan):
         with self.transaction() as db:
@@ -268,12 +280,24 @@ class Journal:
             return row[0] if row else 0
 
     @staticmethod
+    def _insert_policy(db, policy):
+        # Keep the v5 row readable by older clients. An old writer advancing
+        # the revision without the marker restores separate limits.
+        db.execute("INSERT INTO settings VALUES (?,?,?,?,?,?,?,?,?,?)", astuple(policy)[:-1])
+        if policy.shared_budget:
+            db.execute("CREATE TABLE IF NOT EXISTS shared_budget (revision INTEGER NOT NULL)")
+            db.execute("DELETE FROM shared_budget")
+            db.execute("INSERT INTO shared_budget VALUES (?)", (policy.revision,))
+
+    @staticmethod
     def _policy(db):
         rows = db.execute("SELECT * FROM settings").fetchall()
         if len(rows) != 1 or rows[0][1] not in (0, 1) or rows[0][2] not in (0, 1):
             raise Journal.unavailable()
         revision, enabled, paused, *fields = rows[0]
-        policy = Policy(revision, bool(enabled), bool(paused), *fields)
+        marker = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='shared_budget'").fetchone()
+        shared = marker is not None and db.execute("SELECT 1 FROM shared_budget WHERE revision=?", (revision,)).fetchone() is not None
+        policy = Policy(revision, bool(enabled), bool(paused), *fields, shared_budget=shared)
         policy.validate()
         return policy
 
@@ -293,23 +317,29 @@ class Journal:
                 raise Fault("INVALID_POLICY", "Валюту действующего финансового журнала нельзя менять.")
             saved = replace(proposed, revision=current.revision + 1)
             db.execute("DELETE FROM settings")
-            db.execute("INSERT INTO settings VALUES (?,?,?,?,?,?,?,?,?,?)", astuple(saved))
+            self._insert_policy(db, saved)
             return saved
 
-    def update_connection(self, expected_revision, write):
+    def update_connection(self, expected_revision, write, *, preserve_payment=False, slots_ceiling=ACCOUNT_MAX):
         # Serialize deliberate GUI changes and invalidate all open confirmations, including A→B→A.
         with self.transaction() as db:
             current = self._policy(db)
             if current.revision != expected_revision:
                 raise Fault("POLICY_CONFLICT", "Другое окно сохранило настройки. Загрузите текущую версию.")
-            # Commit invalidation first: interruption cannot change the key/contract and retain old grants.
-            db.execute("UPDATE settings SET revision=revision+1,enabled=0")
+            # Commit invalidation and the migrated ceiling before the file can be replaced.
+            # Interruption must not restore old grants or increase effective parallelism.
+            enabled = current.enabled if preserve_payment else False
+            db.execute("UPDATE settings SET revision=revision+1,enabled=?,slots=MIN(slots,?)", (enabled, slots_ceiling))
+            if current.shared_budget:
+                db.execute("UPDATE shared_budget SET revision=revision+1")
         with self.transaction() as db:
             policy = self._policy(db)
-            if policy.revision != expected_revision + 1 or policy.enabled:
+            if policy.revision != expected_revision + 1 or policy.enabled != enabled:
                 raise Fault("POLICY_CONFLICT", "Настройки изменились; подключение не сохранено.")
             write()
             db.execute("UPDATE settings SET revision=revision+1")
+            if policy.shared_budget:
+                db.execute("UPDATE shared_budget SET revision=revision+1")
 
     @staticmethod
     def _day(stamp):
@@ -368,6 +398,7 @@ class Journal:
 
     def _check_dispatch(self, policy, plan):
         self._check_plan(policy, plan, self.now())
+        check_ceiling(plan.amount, plan.ceiling)
         policy.check(plan.operation, money_units(plan.amount), plan.currency)
 
     def before_post(self, plan, job_id):
@@ -412,6 +443,17 @@ class Journal:
                         plan.kind, plan.map_hash, plan.amount, units, plan.currency, attempt, stamp, stamp))
             db.execute("DELETE FROM waiting WHERE plan_id=?", (plan.plan_id,))
             return self._get(db, attempt), True
+
+    def release_unsent_for_reprice(self, old, replacement, attempt):
+        with self.transaction() as db:
+            self._check_plan(self._policy(db), replacement, self.now())
+            self._check_generation(db, replacement)
+            # This reservation was fenced by the transport's first-write hook.
+            # Leave the generation advanced so competing snapshots stay stale.
+            if not db.execute("""DELETE FROM jobs WHERE job_id=? AND plan_id=? AND owner=? AND state='SUBMITTING'
+                                AND fingerprint=? AND request_id IS NULL""",
+                              (attempt, old.plan_id, attempt, old.fingerprint)).rowcount:
+                raise Fault("NOT_SENT")
 
     def submitted(self, job_id, state, request_id, retry_after):
         received = self.now()
