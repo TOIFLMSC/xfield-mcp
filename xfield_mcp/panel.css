@@ -198,16 +198,34 @@ body:has(#catalog-only:not([hidden])) .bar :is(.fd-crumb, .crumb) { display: non
 #catalog-dialog { padding: 0; border: 1px solid var(--line); border-radius: var(--fd-radius);
     margin: min(10dvh, 80px) auto auto; max-height: 86dvh; }
 #catalog-dialog #catalog { display: flex; flex-direction: column; max-height: calc(86dvh - 2px); }
-#catalog-mode { font-weight: var(--fd-weight); }
+#key-form { border-bottom: 1px solid var(--line); padding-bottom: 16px; margin-bottom: 16px; }
+#key-label, #key-state, #catalog-mode { font-weight: var(--fd-weight); }
+#key-help:not(:empty) { margin-top: 4px; }
+.key-actions { display: flex; flex-wrap: wrap; gap: var(--fd-gap); margin-top: 12px; }
+#key-field { display: flex; flex: 1 1 260px; max-width: 440px; min-width: 0; border: 1px solid var(--muted); border-radius: var(--fd-radius); }
+#key-input { flex: 1; min-width: 0; padding: 0 12px; border: 0; background: transparent; border-radius: inherit; font-size: 16px; }
+#key-toggle { display: grid; place-items: center; min-width: 44px; padding: 0; color: var(--muted); }
+#key-input[type=password] + #key-toggle .key-slash { display: none; }
+#key-input:focus { outline: none; }
+#key-field:has(input:focus) { outline: 3px solid var(--focus); outline-offset: -1px; }
+#key-field:has(input[aria-invalid=true]) { border-color: var(--red); outline-color: var(--red); }
+#key-state { width: fit-content; }
+#key-status:not(:empty) { margin-top: 8px; }
+#key-status[data-error=true], #key-delete { color: var(--red); }
+#key-confirm { color: var(--onbrand); background: var(--red); font-weight: var(--fd-weight); }
+#key-confirm:hover:enabled { box-shadow: inset 0 0 0 2px var(--ink); }
 #catalog-note { margin-bottom: 16px; }
-#catalog-check { width: fit-content; transition-property: box-shadow; }
-#catalog-check:hover:enabled { background: var(--focus); }
-#catalog-check:disabled { background: var(--well); color: var(--muted); opacity: 1; }
+#catalog-check, #key-save { width: fit-content; transition-property: box-shadow; }
+#catalog-check:hover:enabled, #key-save:hover:enabled { background: var(--focus); }
+#catalog-check:disabled, #key-save:disabled { background: var(--well); color: var(--muted); opacity: 1; }
 @media (pointer: coarse) { #catalog-open { min-height: 44px; } }
 #catalog-status:not(:empty) { margin-top: 12px; }
 #catalog-status[data-state=partial] { color: var(--warn); }
 #catalog-status[data-state=error], .catalog-group:is([data-state=denied], [data-state=error]) .catalog-state { color: var(--red); }
-#catalog-results:not(:empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-top: 16px; }
+#catalog-results:not(:empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; margin-top: 4px; }
+#catalog-results .technical { grid-column: 1 / -1; }
+#catalog-results .technical summary { color: var(--focus); }
+#catalog-results .technical[open] summary { margin-bottom: 6px; }
 .catalog-state { margin: 4px 0 12px; color: var(--muted); }
 .catalog-model { overflow-wrap: anywhere; }
 .catalog-model summary { font-size: var(--fd-body); }
@@ -215,8 +233,18 @@ body:has(#catalog-only:not([hidden])) .bar :is(.fd-crumb, .crumb) { display: non
 .catalog-model summary .quiet { display: block; font-weight: 500; font-size: var(--fd-label); margin-top: 4px; }
 .catalog-model pre { margin-block: 6px 12px; }
 .catalog-model > .quiet { margin-bottom: 12px; }
+.catalog-structure summary { color: var(--focus); }
+.catalog-calc { display: grid; gap: 4px; background: var(--well); border-radius: var(--fd-radius);
+    padding: 12px; margin-bottom: 12px; font-size: var(--fd-body); font-variant-numeric: tabular-nums; }
+.catalog-calc label { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.catalog-calc select { font: inherit; color: inherit; padding: 0 8px; border: 1px solid var(--line);
+    border-radius: var(--fd-radius); background: var(--surface); max-width: 100%; min-height: 44px; }
+.catalog-calc input { margin: 0; min-height: 44px; min-width: 96px; flex: 1; accent-color: var(--brand); }
+.catalog-calc output { font-weight: var(--fd-weight); }
 @media (max-width: 680px) {
     #catalog-results:not(:empty) { grid-template-columns: minmax(0, 1fr); }
+    #key-field { flex-basis: 100%; max-width: none; }
+    .key-actions > button { flex: 1 1 auto; }
     #catalog-check { width: 100%; }
     #catalog-only { margin-block: 8px; }
 }

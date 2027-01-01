@@ -1,4 +1,6 @@
+import base64
 import ctypes
+import json
 import os
 import subprocess
 import unittest
@@ -9,13 +11,115 @@ from unittest.mock import patch
 import av
 from PIL import Image
 
-from test_contract import I2V, QWEN, Rig, png
+from tests.test_contract import I2V, QWEN, Rig, png
 from xfield_mcp import simulation
-from xfield_mcp.adapter import Download, Reply
+from xfield_mcp.adapter import Download, MediaMap, Reply
+from xfield_mcp.common import Fault, canonical
 from xfield_mcp.files import INPUT_LIMIT
+from xfield_mcp.live import read_contract
+
+
+H3 = "minimax-h3-character-swap"
+EDITS = ("seedream-5.5-edit", "wan-2.7-edit")
+
+
+def character_swap(rig):
+    schema = simulation._schema(dict(duration=simulation._integer(4, 30, 5)), "image_urls", 3)
+    schema["properties"]["video_url"] = dict(type="string", pattern=r"^data:video/mp4;base64,")
+    schema["required"].append("video_url")
+    mapping = MediaMap("video", "video.generate", schema, "image_urls", 1, 3)
+    rig.transport.maps[H3] = rig.app.adapter.maps[H3] = mapping
+    rig.app.adapter.allowed |= {H3}
+    clip = simulation._media("video")[1]
+    (rig.root / "inputs" / "clip.mp4").write_bytes(clip)
+    return clip
 
 
 class Files(Rig, unittest.TestCase):
+    def swap(self, **fields):
+        args = dict(operation="video.generate", references=["clip.mp4", "red.png"])
+        return self.prepare(H3, **(args | fields))
+
+    def test_image_edit_live_map_and_prepare_apply_model_and_schema_bounds(self):
+        from tests.test_live import contract
+
+        schema = simulation._schema({}, "image_urls", 9)
+        profile = contract()
+        row = next(iter(profile["maps"].values()))
+        row.update(operation="image.edit", schema=schema, ref_field="image_urls", ref_min=1, ref_max=9)
+        refs = ["red.png"] * 9
+        mapping = MediaMap("image", "image.edit", schema, "image_urls", 1, 9)
+        for model in (*EDITS, QWEN):
+            with self.subTest(model=model):
+                profile.update(maps={model: row}, allowed_models=[model])
+                if model == QWEN:
+                    with self.assertRaisesRegex(Fault, "UNVERIFIED_PROFILE"):
+                        read_contract(canonical(profile))
+                else:
+                    self.assertEqual(read_contract(canonical(profile)).maps[model].ref_max, 9)
+                self.transport.maps[model] = self.app.adapter.maps[model] = mapping
+                self.app.adapter.allowed |= {model}
+                plan = self.prepare(model, operation="image.edit", references=refs)
+                self.assertEqual(plan["state"], "INVALID_INPUT" if model == QWEN else "PREPARED", plan)
+        narrow = simulation._schema({}, "image_urls", 4)
+        self.transport.maps[EDITS[0]] = self.app.adapter.maps[EDITS[0]] = replace(mapping, schema=narrow)
+        self.assertEqual(self.prepare(EDITS[0], operation="image.edit", references=refs)["state"], "INVALID_INPUT")
+        self.assertEqual(self.call("describe_model", model_id=EDITS[0])["references"]["maximum"], 4)
+
+    def test_character_swap_binds_pinned_mp4_and_image_bytes_to_consent(self):
+        clip = character_swap(self)
+        plan = self.swap()
+        self.assertEqual(plan["state"], "PREPARED", plan)
+        self.assertEqual(plan["settings"]["duration"], 5)
+        self.assertNotIn("video_url", plan["settings"])
+        body = json.loads(self.app.plans[plan["plan_id"]].snapshot.body)
+        self.assertEqual(body["video_url"], "data:video/mp4;base64," + base64.b64encode(clip).decode("ascii"))
+        self.assertEqual(len(body["image_urls"]), 1)
+        description = self.call("describe_model", model_id=H3)
+        self.assertEqual(description["references"], dict(field="image_urls", minimum=1, maximum=3,
+            video=dict(field="video_url", position=1, required=True, extension=".mp4", mime="video/mp4",
+                       maximum_bytes=INPUT_LIMIT), image_start_position=2, simulation_only=True))
+        self.approve(plan)
+        (self.root / "inputs" / "clip.mp4").write_bytes(clip[:-1] + bytes([clip[-1] ^ 1]))
+        self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_character_swap_rejects_urls_wrong_roles_sizes_and_invalid_duration(self):
+        clip = character_swap(self)
+        inputs = self.root / "inputs"
+        (inputs / "fake.mp4").write_bytes(png("red"))
+        (inputs / "broken.mp4").write_bytes(clip[:48])
+        (inputs / "video.png").write_bytes(clip)
+        with (inputs / "large.mp4").open("wb") as stream:
+            stream.truncate(INPUT_LIMIT + 1)
+        for options in (
+            dict(references=["clip.mp4"]), dict(references=["clip.mp4"] + ["red.png"] * 4),
+            dict(references=["red.png", "clip.mp4"]), dict(references=["https://example.invalid/c.mp4", "red.png"]),
+            dict(references=["fake.mp4", "red.png"]), dict(references=["broken.mp4", "red.png"]),
+            dict(references=["large.mp4", "red.png"]), dict(references=["clip.mp4", "video.png"]),
+            dict(parameters={"video_url": "https://example.invalid/c.mp4"}),
+            dict(parameters={"image_urls": ["https://example.invalid/a.png"]}),
+            *(dict(parameters={"duration": invalid}) for invalid in (3, 31, 4.5, True, "5")),
+        ):
+            with self.subTest(options=options):
+                self.assertIn(self.swap(**options)["state"], {"INVALID_INPUT", "UNSAFE_FILE"})
+        for duration in (4, 30):
+            plan = self.swap(parameters={"duration": duration}, references=["clip.mp4", "red.png", "blue.png", "red.png"])
+            self.assertEqual(plan["state"], "PREPARED", plan)
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_character_swap_is_blocked_in_live_before_checking_connection(self):
+        with patch.object(self.app.adapter, "connection", object()):
+            self.assertEqual(self.swap()["state"], "VIDEO_INPUT_SIMULATION_ONLY")
+        self.assertEqual(self.transport.count("GET"), 0)
+        self.assertEqual(self.transport.count("POST"), 0)
+        character_swap(self)
+        self.app.adapter.catalog("video")
+        with patch.object(self.app.adapter, "connection", object()):
+            model = self.app.adapter.describe(H3)
+        self.assertEqual((model["available"], model["reason"], model["stale"]),
+                         (False, "VIDEO_INPUT_SIMULATION_ONLY", False))
+
     def test_prepare_and_submit_leave_inputs_intact(self):
         inputs = self.root / "inputs"
         before = {path.name: path.read_bytes() for path in inputs.iterdir()}
@@ -251,7 +355,20 @@ class Files(Rig, unittest.TestCase):
         self.assertEqual(self.transport.count("GET", metadata_path), 2)
         self.assertEqual(self.transport.count("POST"), 1)
 
-    def test_fetch_rejects_unsafe_urls_peers_and_invalid_streams(self):
+    def test_fetch_rejects_untrusted_delivery_urls_before_download(self):
+        job = self.complete(self.prepare())
+        for url in ("https://127.0.0.1/local", "https://delivery.invalid@evil.invalid/path",
+                    "https://delivery.invalid.evil.invalid/image/sample", "https://sub.delivery.invalid/image/sample",
+                    "http://delivery.invalid/image/sample", "https://delivery.invalid:444/image/sample"):
+            with self.subTest(url=url), patch.object(self.transport, "download") as download:
+                self.transport.result_url = url
+                result = self.call("fetch", job_id=job["job_id"])
+                self.assertEqual(result["state"], "UNSAFE_DELIVERY")
+                download.assert_not_called()
+        self.assertEqual(list((self.root / "outputs").iterdir()), [])
+        self.assertEqual(self.transport.count("POST"), 1)
+
+    def test_fetch_rejects_invalid_delivery_streams(self):
         job = self.complete(self.prepare())
         safe = Download(200, "image/png", None, [png("red")])
 
@@ -259,23 +376,13 @@ class Files(Rig, unittest.TestCase):
             yield png("red")[:24]
             raise OSError("sensitive internal detail")
 
-        for overrides in (dict(result_url="https://127.0.0.1/local"),
-                          dict(result_url="https://delivery.invalid@evil.invalid/path"),
-                          dict(peer="::ffff:127.0.0.1"), dict(peer="169.254.169.254"),
-                          dict(next_download=replace(safe, status=302)),
-                          dict(next_download=replace(safe, mime="text/plain")),
-                          dict(next_download=replace(safe, length=50 * 1024**2 + 1)),
-                          dict(next_download=replace(safe, chunks=broken())),
-                          dict(next_download=replace(safe, chunks=[b"not png"])),
-                          dict(next_download=replace(safe, length=1))):
-            with self.subTest(keys=list(overrides)):
-                for key, value in overrides.items():
-                    setattr(self.transport, key, value)
+        for reply in (replace(safe, status=302), replace(safe, mime="text/plain"),
+                      replace(safe, length=50 * 1024**2 + 1), replace(safe, chunks=broken()),
+                      replace(safe, chunks=[b"not png"]), replace(safe, length=1)):
+            with self.subTest(status=reply.status, mime=reply.mime, length=reply.length):
+                self.transport.next_download = reply
                 got = self.call("fetch", job_id=job["job_id"])
                 self.assertFalse(got["ok"], got)
                 self.assertNotIn("sensitive", str(got))
                 self.assertEqual(list((self.root / "outputs").iterdir()), [])
-                self.transport.result_url = None
-                self.transport.peer = "93.184.216.34"
-                self.transport.next_download = None
         self.assertEqual(self.transport.count("POST"), 1)

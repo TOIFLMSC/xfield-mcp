@@ -9,8 +9,9 @@ from threading import Lock
 import av
 from PIL import Image, ImageOps
 
+from .adapter import CHARACTER_SWAP
 from .common import Fault, digest
-from .files import IMAGE_FORMATS, INPUT_LIMIT, PIXELS, open_job_result, read_reference
+from .files import IMAGE_FORMATS, INPUT_LIMIT, PIXELS, mp4_frame, open_job_result, read_reference
 
 PREVIEW_SIZE = (1024, 1024)
 IMAGE_ERRORS = (OSError, ValueError, SyntaxError, Image.DecompressionBombError)
@@ -54,6 +55,11 @@ def snapshot_parts(plan):
     body = json.loads(plan.snapshot.body)
     refs = body.pop("image_urls", body.pop("image_url", []))
     refs = [refs] if isinstance(refs, str) else refs
+    video = body.pop("video_url", None)
+    if video is not None or plan.model_id == CHARACTER_SWAP:
+        if plan.model_id != CHARACTER_SWAP or not isinstance(video, str) or not video.startswith("data:video/mp4;base64,"):
+            raise ValueError
+        refs = [video, *refs]
     if len(refs) != len(plan.references):
         raise ValueError
     return body, list(zip(plan.references, refs))
@@ -80,15 +86,26 @@ def entry(name, checksum, image, size):
     return dict(name=name, width=size[0], height=size[1], sha256=checksum, preview=png_uri(image))
 
 
-def snapshot_image(uri, limit=PREVIEW_SIZE):
+def _snapshot_bytes(uri, allowed):
     header, data = uri.split(",", 1)
-    allowed = {"data:" + mime + ";base64": mime for mime, _ in IMAGE_FORMATS.values()}
     if header not in allowed or len(data) > ((INPUT_LIMIT + 2) // 3) * 4:
         raise ValueError
     raw = base64.b64decode(data, validate=True)
-    if len(raw) > INPUT_LIMIT:
+    if not 0 < len(raw) <= INPUT_LIMIT:
         raise ValueError
-    image, size = image_from_stream(BytesIO(raw), limit=limit, expected_mime=allowed[header])
+    return raw, allowed[header]
+
+
+def snapshot_image(uri, limit=PREVIEW_SIZE):
+    if uri.startswith("data:video/mp4;base64,"):
+        raw, _ = _snapshot_bytes(uri, {"data:video/mp4;base64": "video/mp4"})
+        try:
+            image, size = video_frame(BytesIO(raw), limit=limit)
+        except av.error.FFmpegError:
+            raise ValueError from None
+    else:
+        raw, mime = _snapshot_bytes(uri, {"data:" + mime + ";base64": mime for mime, _ in IMAGE_FORMATS.values()})
+        image, size = image_from_stream(BytesIO(raw), limit=limit, expected_mime=mime)
     return image, size, digest(raw)
 
 
@@ -100,44 +117,32 @@ def snapshot_entries(refs):
     return result
 
 
-def reopened_entries(root, refs):
+def reopened_entries(root, refs, video_first):
     result, base = [], None
     for number, (name, checksum) in enumerate(refs, 1):
         try:
-            mime, raw = read_reference(root, name)
-            if digest(raw) == checksum:
+            mime, raw = read_reference(root, name, video=number == 1 and video_first, expected_sha256=checksum)
+            if mime == "video/mp4":
+                image, size = video_frame(BytesIO(raw))
+            else:
                 image, size = image_from_stream(BytesIO(raw), expected_mime=mime)
-                result.append(dict(entry(name, checksum, image, size), number=number))
-                if len(refs) == 1:
-                    base = image
-        except (Fault, *IMAGE_ERRORS):
+            result.append(dict(entry(name, checksum, image, size), number=number))
+            if len(refs) == 1:
+                base = image
+        except (Fault, *IMAGE_ERRORS, av.error.FFmpegError):
             pass
     return result, base
 
 
-def video_frame(stream):
-    # Media was validated at fetch. Limit probing, threads and packets for a still preview.
-    with av.open(stream, format="mp4", options={"enable_drefs": "0", "use_absolute_path": "0",
-                                               "protocol_whitelist": "", "probesize": "1048576",
-                                               "analyzeduration": "1000000"}) as container:
-        video, = container.streams.video
-        if not 0 < video.width * video.height <= PIXELS:
-            raise ValueError
-        video.thread_count = 1
-        video.codec_context.options = {"max_pixels": str(PIXELS)}
-        total = 0
-        for count, packet in enumerate(container.demux(video)):
-            total += packet.size
-            if count >= 64 or total > 16 * 1024**2:
-                break
-            for frame in packet.decode():
-                width, height = size = frame.width, frame.height
-                if not 0 < width * height <= PIXELS:
-                    raise ValueError
-                scale = min(1, PREVIEW_SIZE[0] / width, PREVIEW_SIZE[1] / height)
-                return frame.reformat(width=max(1, round(width * scale)), height=max(1, round(height * scale)),
-                                      format="rgb24").to_image(), size
-    raise ValueError
+def video_frame(stream, *, limit=PREVIEW_SIZE):
+    size = stream.seek(0, 2)
+    stream.seek(0)
+    frame = mp4_frame(stream, size)
+    width, height = frame.width, frame.height
+    scale = min(1, limit[0] / width, limit[1] / height)
+    image = frame.reformat(width=max(1, round(width * scale)), height=max(1, round(height * scale)),
+                           format="rgb24").to_image()
+    return image, (width, height)
 
 
 def result_entry(root, job):

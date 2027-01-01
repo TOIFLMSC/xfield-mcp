@@ -4,12 +4,13 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from io import BytesIO
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw, ImageEnhance
 
 from tests.test_contract import I2V, QWEN, Rig
-from xfield_mcp import panel, simulation
+from tests.test_files import H3, character_swap
+from xfield_mcp import panel, previews, simulation
 from xfield_mcp.adapter import Download
 from xfield_mcp.common import canonical
 from xfield_mcp.panel import Actions
@@ -50,6 +51,41 @@ class Previews(Rig, unittest.TestCase):
         self.assertEqual(self.request("decide", action=action, allow=True)["state"], "CONFIRMED")
         self.assertEqual(self.request("decide", action=action, allow=True)["state"], "STALE_ACTION")
         return review
+
+    def test_manual_never_shows_clip_bytes_in_review_or_approved_details(self):
+        clip = character_swap(self)
+        plan = self.prepare(H3, operation="video.generate", references=["clip.mp4", "red.png"])
+        self.assertEqual(plan["state"], "PREPARED", plan)
+        pid = plan["plan_id"]
+        review = self.confirm(pid)
+        video, _ = review["references"]
+        self.assertEqual((video["number"], video["name"], video["sha256"]),
+                         (1, "clip.mp4", hashlib.sha256(clip).hexdigest()))
+        self.assertTrue(video["preview"].startswith("data:image/png;base64,"))
+        approved = self.request("preview", plan_id=pid, details=True)
+        self.assertEqual(approved["references"], review["references"])
+        for body in (review["body"], approved["details"]["body"]):
+            self.assertNotIn("video_url", body)
+            self.assertNotIn("data:", str(body))
+        refs = tuple((ref["name"], ref["sha256"]) for ref in review["references"])
+        reopened, _ = previews.reopened_entries(self.root / "inputs", refs, video_first=True)
+        self.assertEqual(reopened, review["references"])
+        (self.root / "inputs" / "clip.mp4").write_bytes(clip[:-1] + bytes([clip[-1] ^ 1]))
+        with patch("xfield_mcp.files.mp4_frame") as decode:
+            reopened, _ = previews.reopened_entries(self.root / "inputs", refs, video_first=True)
+            self.assertEqual([ref["number"] for ref in reopened], [2])
+            decode.assert_not_called()
+
+    def test_legacy_review_writes_no_clip_to_text_widget(self):
+        from xfield_mcp.gui import Review
+
+        character_swap(self)
+        reply = self.prepare(H3, operation="video.generate", references=["clip.mp4", "red.png"])
+        plan = replace(self.app.plans[reply["plan_id"]], references=("red.png",))
+        view = Mock()
+        with self.assertRaises(ValueError):
+            Review._render(None, view, plan)
+        view.insert.assert_not_called()
 
     def test_review_titles_and_waiting_only_reopen_original_bytes(self):
         pid = self.plan()["plan_id"]

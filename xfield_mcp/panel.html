@@ -104,8 +104,31 @@
         <button id="catalog-close" class="tool" type="button">Закрыть</button>
       </div>
       <div class="settings-body">
+        <template id="key-template">
+          <form id="key-form" method="post" autocomplete="off" aria-label="Ключ XField">
+            <label id="key-label" for="key-input">Ключ API XField</label>
+            <p id="key-state" role="status" tabindex="-1"></p>
+            <p id="key-help" class="quiet"></p>
+            <div class="key-actions">
+              <div id="key-field">
+                <input id="key-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="key-help key-status">
+                <button id="key-toggle" type="button" aria-controls="key-input" aria-label="Показать ключ">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="key-slash" d="M3 3L21 21"/>
+                  </svg>
+                </button>
+              </div>
+              <button id="key-save" type="submit" class="fd-primary" data-fd="action">Сохранить ключ</button>
+              <button id="key-replace" type="button" class="tool">Заменить</button>
+              <button id="key-delete" type="button">Удалить</button>
+              <button id="key-confirm" type="button" aria-describedby="key-state key-help">Удалить ключ</button>
+              <button id="key-cancel" type="button" class="tool">Отмена</button>
+            </div>
+            <p id="key-status" role="status" tabindex="-1"></p>
+          </form>
+        </template>
         <p id="catalog-mode"></p>
-        <p id="catalog-note" class="quiet">Проверка читает каталоги изображений и видео. Она не подтверждает право на генерацию или цены.</p>
+        <p id="catalog-note" class="quiet">Раскройте модель, чтобы проверить параметры и тариф. Расчёт округляется вверх до сотых и не разрешает списание.</p>
         <button id="catalog-check" class="fd-primary" data-fd="action" type="button" aria-describedby="catalog-mode catalog-note">Проверить каталоги</button>
         <p id="catalog-status" role="status" tabindex="-1"></p>
         <div id="catalog-results"></div>

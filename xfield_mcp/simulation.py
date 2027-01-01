@@ -3,8 +3,10 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, replace
+from decimal import Decimal, DecimalException
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -33,24 +35,96 @@ def _schema(extra, ref=None, count=0):
     return dict(type="object", properties=props, required=["prompt", *([ref] if ref else [])], additionalProperties=False)
 
 
-def _size(maximum):
+def _size(maximum, presets=("square", "portrait", "landscape"), *, union="oneOf"):
     side = _integer(256, maximum, multipleOf=16)
     dims = dict(type="object", properties=dict(width=side, height=side), required=["width", "height"], additionalProperties=False)
-    return dict(oneOf=[dict(enum=["square", "portrait", "landscape"]), dims], default="square")
+    return {union: [dict(enum=list(presets)), dims], "default": "square"}
 
 
 def _maps():
-    krea = MediaMap("image", "image.generate", _schema(dict(steps=_integer(4, 20, 12), image_size=_size(2048))))
-    qwen = MediaMap("image", "image.edit", _schema(dict(steps=_integer(10, 60, 20), image_size=_size(1536)), "image_urls", 3),
-                    "image_urls", 1, 3)
-    videos = {}
-    for model, field, count in (("wan-3.0-prime-uncensored", "image_urls", 9), ("wan-3.0-prime-i2v-uncensored", "image_url", 1)):
-        schema = _schema(dict(duration=_integer(2, 15, 5), resolution=dict(enum=["480p", "720p"], default="480p"),
-                              orientation=dict(enum=["landscape", "portrait"], default="landscape"),
-                              audio=dict(type="boolean", default=False)), field, count)
-        videos[model] = MediaMap("video", "video.generate", schema, field, 1, count, (("480p", "0.037"), ("720p", "0.081")), True)
-    return {"krea2-gonzalomo-v4-snapshot": krea, "test-krea-extra": krea, "test-qwen-edit": qwen,
-            "test-incompatible": krea, "test-other-provider": krea, **videos}
+    # Bounds/defaults not supplied by the observed contract are demo choices, not provider guarantees.
+    one_image = _integer(1, 1, 1)
+    image_count = _integer(1, 4, 1)
+    negative_prompt = dict(type="string", maxLength=4000)
+    krea_qwen_presets = ("square", "portrait", "landscape", "wide", "square_hd", "portrait_4_3", "portrait_16_9",
+                         "landscape_4_3", "landscape_16_9")
+    edit_presets = ("square", "portrait", "landscape", "portrait_4_3", "landscape_4_3", "tall", "wide", "ultrawide")
+    krea = MediaMap("image", "image.generate", _schema(dict(
+        num_inference_steps=_integer(4, 20, 12), guidance_scale=dict(type="number", minimum=0, maximum=10),
+        image_size=_size(2048, krea_qwen_presets, union="anyOf"), realism_strength=dict(type="number", minimum=0, maximum=2),
+        num_images=one_image)))
+    qwen = MediaMap("image", "image.edit", _schema(dict(
+        num_inference_steps=_integer(10, 60, 20), guidance_scale=dict(type="number", minimum=0),
+        lora_scale=dict(type="number", minimum=0), negative_prompt=negative_prompt,
+        image_size=_size(1536, krea_qwen_presets, union="anyOf"),
+        num_images=one_image), "image_urls", 3), "image_urls", 1, 3)
+    edit_size = dict(type="string", enum=[*edit_presets, *(name + "_2k" for name in edit_presets)], default="square")
+    edit = MediaMap("image", "image.edit", _schema(dict(image_size=edit_size, num_images=image_count), "image_urls", 9),
+                    "image_urls", 1, 9, (("", "0.13"),))
+
+    resolutions = ["draft", "standard", "native"]
+    swap_resolution = dict(type="string", enum=[*resolutions, "portrait"], default="standard")
+    ref2va_resolution = dict(swap_resolution, enum=[*swap_resolution["enum"], "square"])
+    pink_resolution = dict(swap_resolution, enum=[*resolutions, "sample"])
+    pink = _schema(dict(duration=dict(type="number", minimum=2, maximum=15, default=5), resolution=pink_resolution, negative_prompt=negative_prompt,
+                        negative_audio_prompt=negative_prompt), "image_url", 1)
+    pink["required"] = ["prompt"]
+    point = dict(type="array", minItems=2, maxItems=2, items=False,
+                 prefixItems=[dict(type="number", minimum=0, maximum=1) for _ in range(2)])
+    swap = _schema(dict(
+        duration=dict(type="number", minimum=4, maximum=30, default=5), resolution=swap_resolution,
+        video_url=dict(type="string", pattern="^data:video/mp4;base64,"), detect_at=dict(type="number", minimum=0),
+        subject=dict(type="integer", minimum=0),
+        subject_point=dict(anyOf=[point, dict(type="null")], default=None),
+        match_source=dict(type="boolean"), swap_strength=dict(type="number", minimum=0, maximum=1),
+        turbo=dict(type="boolean"), num_inference_steps=dict(type="integer", minimum=1)), "image_urls", 3)
+    swap["required"].append("video_url")
+    videos = {
+        "pinkcherry-1.8": MediaMap("video", "video.generate", pink, "image_url", 0, 1, (("", "0.32"),)),
+        "minimax-h3-ref2va": MediaMap("video", "video.generate", _schema(dict(
+            duration=dict(type="number", minimum=5, maximum=15, default=5), resolution=ref2va_resolution),
+            "image_urls", 9), "image_urls", 1, 9, (("", "0.41"),)),
+        "minimax-h3-character-swap": MediaMap("video", "video.generate", swap, "image_urls", 1, 3, (("", "0.62"),)),
+    }
+    # Synthetic, per-second demo rates; orientation variants use the same rate as their base resolution.
+    rates = tuple((base + suffix, amount) for base, amount in (("480p", "0.037"), ("720p", "0.081"), ("1080p", "0.137"))
+                  for suffix in ("", "_portrait", "_square"))
+    for model, field, count in (("wan-3.0-prime-uncensored", "image_urls", 9), ("wan-3.0-prime-i2v-uncensored", "image_url", 1),
+                                ("happywan-prime-pro-uncensored", "image_urls", 9)):
+        schema = _schema(dict(duration=dict(type="number", minimum=2, maximum=15, default=5),
+                              resolution=dict(type="string", enum=[key for key, _ in rates], default="480p"),
+                              audio=dict(type="boolean", default=False), num_images=image_count), field, count)
+        videos[model] = MediaMap("video", "video.generate", schema, field, 1, count, rates, True)
+
+    # Keep the flat test records and their legacy schemas for independent control cases.
+    test_krea = replace(krea, schema=_schema(dict(steps=_integer(4, 20, 12), image_size=_size(2048))))
+    test_qwen = replace(qwen, schema=_schema(dict(steps=_integer(10, 60, 20), image_size=_size(1536)), "image_urls", 3))
+    return {"krea2-gonzalomo-v4-snapshot": krea, "qwen-image-edit-2511-nsfw": qwen,
+            "seedream-5.5-edit": edit, "wan-2.7-edit": edit, "test-krea-extra": test_krea, "test-qwen-edit": test_qwen,
+            "test-incompatible": test_krea, "test-other-provider": test_krea, **videos}
+
+
+def _provider_schema(model, local_schema):
+    schema = deepcopy(local_schema)
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return schema
+    if model in ("krea2-gonzalomo-v4-snapshot", "qwen-image-edit-2511-nsfw"):
+        size = properties.get("image_size")
+        branches = size.get("anyOf") if isinstance(size, dict) else None
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict) and branch.get("type") == "object" and branch.get("additionalProperties") is False:
+                    # The catalog publishes this branch open; its active local map is closed.
+                    branch.pop("additionalProperties")
+    properties["webhook_url"] = dict(type="string", format="uri")
+    if model in ("krea2-gonzalomo-v4-snapshot", "pinkcherry-1.8"):
+        lora = dict(type="object", properties=dict(path=dict(type="string", minLength=1),
+                                                  scale=dict(type="number", minimum=0, maximum=2)),
+                    required=["path"], additionalProperties=False)
+        properties.update(character=dict(type="string"), characters=dict(type="array", items=dict(type="string")),
+                          loras=dict(type="array", maxItems=3, items=lora))
+    return schema
 
 
 PROVIDER_SCHEMA = """
@@ -101,7 +175,6 @@ class SyntheticTransport:
         self.last_post = self.next_download = self.last_unknown_id = self.result_url = None
         self.replies = {}
         self.timeout_after_post = self.timeout_after_cancel = self.complete_before_cancel = False
-        self.peer = "93.184.216.34"
         self.download_headers = None
 
     @contextmanager
@@ -111,11 +184,12 @@ class SyntheticTransport:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
 
-    def request(self, request, *, timeout, attempt=None, before_send=None, on_retry_after=None):
+    def request(self, request, *, timeout, attempt=None, before_send=None, on_retry_after=None, post_guard=None):
         assert request.origin == ORIGIN and timeout <= 30
         if before_send is not None and not before_send():
             return None
-        result = self._execute(request, attempt)
+        with post_guard() if post_guard is not None else nullcontext():
+            result = self._execute(request, attempt)
         if request.method == "POST" and self.timeout_after_post:
             self.timeout_after_post = False
             self.last_unknown_id = result.data.get("request_id")
@@ -131,9 +205,26 @@ class SyntheticTransport:
         if path not in ("/models?kind=image", "/models?kind=video"):
             raise Fault("UNSAFE_ROUTE")
         kind = path.split("=")[1]
-        models = [dict(id=model, kind=kind, available=True, provider="xfield", input_schema=mapping.schema)
-                  for model, mapping in self.maps.items() if mapping.kind == kind]
-        if kind == "image":
+        models = []
+        for model, mapping in self.maps.items():
+            if mapping.kind != kind or self.path is None and model.startswith("test-"):
+                continue
+            entry = dict(id=model, kind=kind, available=True, provider="xfield")
+            rates = dict(mapping.rates)
+            if model.startswith("test-"):
+                pricing = dict(currency=mapping.currency, unit="second" if mapping.per_second else "request", rates=rates)
+                entry.update(input_schema=mapping.schema, pricing=pricing)
+            else:
+                pricing = dict(prompt="0", completion="0", image="0", image_output="0", video_output="0", request=rates.get(""))
+                if mapping.per_second:
+                    pricing["video_second"] = rates
+                    try:
+                        pricing["request"] = format(5 * Decimal(rates.get("720p", "0")), "f")
+                    except (DecimalException, TypeError, ValueError):
+                        pricing["request"] = "0"  # The malformed rate remains visible in the synthetic table.
+                entry.update(xfield=dict(input_schema=_provider_schema(model, mapping.schema)), pricing=pricing)
+            models.append(entry)
+        if kind == "image" and self.path is not None:
             for entry in models:
                 if entry["id"] == "test-other-provider":
                     entry["provider"] = "different"
@@ -187,10 +278,9 @@ class SyntheticTransport:
                 return Reply(200, data | dict(status=status, seed=842) | ({"images": [item]} if kind == "image" else {"video": item}))
             return Reply(404, {})
 
-    def download(self, url, *, check_peer, timeout, before_send=None, on_retry_after=None):
+    def download(self, url, *, timeout, before_send=None, on_retry_after=None):
         assert timeout <= 120
         self.download_headers = {}
-        check_peer(self.peer)
         if before_send is not None and not before_send():
             return None
         if self.next_download is not None:

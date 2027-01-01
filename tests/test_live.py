@@ -1,3 +1,4 @@
+import socket
 import tempfile
 import time
 import unittest
@@ -70,19 +71,149 @@ class CatalogDiagnostic(unittest.TestCase):
         found = {model["id"]: model for model in image["models"]}
         self.assertEqual({key: model["state"] for key, model in found.items()},
                          {MODEL: "match", "test-disabled": "disabled", "test-not-allowed": "disabled",
-                          "test-mismatch": "mismatch", "test-unknown": "unmapped", "test-webhook": "invalid",
+                          "test-mismatch": "mismatch", "test-unknown": "unmapped", "test-webhook": "unmapped",
                           "test-ref": "invalid", "test-no-schema": "invalid"})
+        self.assertEqual(found["test-webhook"]["excluded"], ["webhook_url"])
+        self.assertEqual(found["test-ref"]["reason"], "schema_unsupported")
+        self.assertEqual(found["test-no-schema"]["reason"], "schema_missing")
         properties = found["test-unknown"]["schema"]["properties"]
         self.assertEqual(properties["steps"], dict(type="integer", minimum=2, maximum=25))
         self.assertEqual(properties["style"], dict(type="string", enum_count=2, enum_types=["string"]))
         self.assertEqual(properties["choice"], dict(enum_count=5, enum_types=["boolean", "integer", "null", "number", "string"]))
         self.assertEqual(found["test-webhook"]["schema"]["properties"]["webhook_url"], dict(type="string"))
-        self.assertTrue(all(set(model) == {"id", "state", "schema", "price_present"} for model in found.values()))
+        self.assertTrue(all({"id", "state", "schema", "price_present", "schema_source"} <= model.keys()
+                            for model in found.values()))
         self.assertFalse(found[MODEL]["price_present"])  # A local tariff is not catalog data.
         self.assertTrue(found["test-unknown"]["price_present"])
         for value in ("do not publish this", "sensitive fixture value", "https://", "untrusted regex", "arbitrary data",
                       "another private choice", "1948", "76.238"):
             self.assertNotIn(value, str(image))
+
+    def test_manual_projects_known_exclusions_and_only_allowlisted_enum_values(self):
+        from xfield_mcp import diagnostics
+
+        base = contract()["maps"][MODEL]["schema"]
+        uri = dict(type="string", format="uri", description="https://private.invalid/path")
+        character = dict(type="object", properties={"path": uri}, required=["path"])
+        options = dict(resolution=dict(enum=["720p_portrait", "720p_square", "https://private.invalid/res"]),
+                       image_size=dict(oneOf=[dict(enum=["square_hd", "private-size"]),
+                                               dict(type="object", additionalProperties=False, properties={
+                                                   "width": dict(type="integer", enum=[512, 1024])})]),
+                       output_format=dict(enum=["png", "webp", "private-format"]),
+                       duration=dict(enum=[2, 5, 15]), audio=dict(enum=[True, False]),
+                       preset=dict(enum=["png", "720p_portrait"]))
+        active = dict(base, properties={**base["properties"], **options})
+        extended = dict(active, properties=dict(active["properties"], webhook_url=uri, character=character,
+                       characters=dict(type="array", items=character), loras=dict(type="array", items=character)))
+        swap = dict(base, properties=dict(video_url=dict(type="string"), webhook_url=uri), required=["video_url"])
+        krea, pink, h3 = "krea2-gonzalomo-v4-snapshot", "pinkcherry-1.8", "minimax-h3-character-swap"
+        cases = {
+            krea: ("image", extended, "match", None, ["character", "characters", "loras", "webhook_url"]),
+            pink: ("video", extended, "unmapped", "model_unmapped", ["character", "characters", "loras", "webhook_url"]),
+            h3: ("video", swap, "simulation_only", "simulation_only", ["webhook_url"]),
+            "other-model": ("image", extended, "invalid", "schema_unsafe", []),
+            "required-webhook": ("image", dict(extended, required=["prompt", "webhook_url"]), "invalid", "schema_unsafe", []),
+            "dependent-webhook": ("image", dict(extended, dependentRequired={"prompt": ["webhook_url"]}),
+                                  "invalid", "schema_unsupported", []),
+            "conditional-webhook": ("image", dict(extended, allOf=[dict(type="object", additionalProperties=False,
+                                                                     properties={"webhook_url": dict(type="string")})]),
+                                    "invalid", "schema_unsafe", []),
+            "active-open": ("image", dict(base, properties=dict(base["properties"], options=dict(type="object"))),
+                            "invalid", "schema_unsafe", []),
+            "active-ref": ("image", dict(base, properties=dict(base["properties"], other={"$ref": "fixture-ref"})),
+                           "invalid", "schema_unsupported", []),
+            "conflict": ("image", base, "invalid", "schema_conflict", []),
+        }
+
+        class Transport:
+            def request(self, request, **kwargs):
+                rows = [dict(id=model, xfield=dict(input_schema=schema), **({"input_schema": {}} if model == "conflict" else {}))
+                        for model, (kind, schema, *_rest) in cases.items() if request.path.endswith(kind)]
+                return Reply(200, {"data": rows})
+
+        mapping = replace(live.read_contract(canonical(contract())).maps[MODEL], schema=active)
+        groups = diagnostics.inspect_catalog(Adapter(Transport(), {krea: mapping}, [krea], (), lambda: 1))
+        models = {model["id"]: model for group in groups for model in group["models"]}
+        for model, (_, _, state, reason, excluded) in cases.items():
+            with self.subTest(model=model):
+                item = models[model]
+                self.assertEqual((item["state"], item["reason"], item["excluded"]), (state, reason, excluded))
+        props = models[krea]["schema"]["properties"]
+        self.assertEqual(props["loras"]["items"]["properties"]["path"], {"type": "string"})
+        self.assertEqual(props["resolution"]["enum"], ["720p_portrait", "720p_square"])
+        self.assertEqual(props["image_size"]["enum"], ["square_hd"])
+        self.assertEqual(props["image_size"]["oneOf"][1]["properties"]["width"]["enum"], [512, 1024])
+        self.assertEqual(props["output_format"]["enum"], ["png", "webp"])
+        self.assertEqual(props["duration"]["enum"], [2, 5, 15])
+        self.assertEqual(props["audio"]["enum"], [True, False])
+        self.assertNotIn("enum", props["preset"])
+        self.assertNotIn("private", str(groups))
+        self.assertNotIn("fixture-ref", str(groups))
+
+    def test_catalog_only_estimates_selectable_resolutions_for_one_result(self):
+        from xfield_mcp import diagnostics
+
+        base = contract()["maps"][MODEL]["schema"]
+        price = dict(currency="USD", unit="second", rates={"480p": "0.037"})
+        props = dict(base["properties"], duration=dict(type="integer", minimum=2, maximum=15),
+                     resolution=dict(enum=["480p"]), num_images=dict(type="integer", minimum=1, maximum=4))
+        cases = {"ok": props, "batch": dict(props, num_images=dict(type="integer", minimum=2, maximum=4)),
+                 "too-long": dict(props, duration=dict(type="integer", minimum=2, maximum=16)),
+                 "inverted": dict(props, duration=dict(type="integer", minimum=8, maximum=5)),
+                 "open": dict(props, resolution=dict(type="string")),
+                 "partial": dict(props, resolution=dict(enum=["720p", "4320p"])),
+                 "hidden": dict(props, resolution=dict(enum=["private-size"]))}
+        partial = dict(price, rates={"4320p": "0.123"})
+
+        class Transport:
+            def request(self, request, **kwargs):
+                rows = [dict(id=name, input_schema=dict(base, properties=fields), pricing=partial if name == "partial" else price)
+                        for name, fields in cases.items()]
+                return Reply(200, {"data": rows if request.path.endswith("video") else []})
+
+        _, video = diagnostics.inspect_catalog(Adapter(Transport(), {}, (), (), lambda: 1))
+        self.assertEqual({row["id"] for row in video["models"]}, set(cases))
+        for row in video["models"]:
+            with self.subTest(model=row["id"]):
+                self.assertEqual(row["price"], partial if row["id"] == "partial" else price)
+                self.assertEqual(row.get("rates_only", False), row["id"] != "ok")
+
+    def test_media_catalog_distinguishes_request_price_and_resolution_rates(self):
+        from xfield_mcp import diagnostics
+        from xfield_mcp.transport import parse_json
+
+        base = contract()["maps"][MODEL]["schema"]
+        fixed = dict(prompt="0", completion="0", image="0.00", image_output="0", video_output="0", request="0.23")
+        timed = dict(fixed, request="0.55", video_second={"480p": "0.07", "720p": "0.11", "720p_square": "0.14"})
+        dimensions = dict(type="object", properties={k: dict(type="integer") for k in ("width", "height")},
+                          required=["width", "height"], additionalProperties=False)
+        size = dict(anyOf=[dict(type="string", enum=["square", "wide"]), dimensions], default="wide")
+        image = dict(base, properties=dict(base["properties"], image_size=size))
+        duration = parse_json(b'{"type":"number","minimum":2.0,"maximum":15.0,"default":6.0}', catalog=True)
+        video = dict(base, properties=dict(base["properties"], duration=duration,
+                                           resolution=dict(type="string", enum=["480p", "720p", "720p_square"], default="720p")))
+        offers = {"timed": timed, "extra": dict(timed, video_output="0.01"), "empty": dict(timed, video_second={}),
+                  "unknown": dict(timed, surcharge="0.01"), "bad": dict(timed, video_second={"720p": False}),
+                  "partial": dict(request="0.23"), "ambiguous": dict(timed, currency="EUR")}
+
+        class Transport:
+            def request(self, request, **kwargs):
+                rows = [dict(id="fixed", xfield=dict(input_schema=image), pricing=fixed)] if request.path.endswith("image") else [
+                    dict(id=name, xfield=dict(input_schema=video), pricing=offer) for name, offer in offers.items()]
+                return Reply(200, {"data": rows})
+
+        images, videos = diagnostics.inspect_catalog(Adapter(Transport(), {}, (), (), lambda: 1))
+        photo, = images["models"]
+        self.assertEqual(photo.get("price"), dict(currency="USD", unit="request", rates={"": "0.23"}))
+        self.assertEqual(photo["schema"]["properties"]["image_size"]["enum"], ["square", "wide"])
+        by_id = {row["id"]: row for row in videos["models"]}
+        clip = by_id.pop("timed")
+        self.assertEqual(clip.get("price"), dict(currency="USD", unit="second", rates=timed["video_second"]))
+        self.assertFalse(clip.get("rates_only"))
+        props = clip["schema"]["properties"]
+        self.assertEqual((props["resolution"]["default"], props["duration"]["default"]), ("720p", 6))
+        self.assertEqual(by_id["extra"]["price_shape"][0]["numbers"]["video_second.720p_square"], "0.14")
+        self.assertFalse(any("price" in row for row in by_id.values()))
 
     def test_price_presence_preserves_zero_and_does_not_return_catalog_values(self):
         from xfield_mcp import diagnostics
@@ -102,6 +233,69 @@ class CatalogDiagnostic(unittest.TestCase):
         image, _ = diagnostics.inspect_catalog(Adapter(Transport(), {}, (), (), lambda: 1))
         self.assertEqual([model["price_present"] for model in image["models"]], [present for _, present in fixtures])
         self.assertNotIn("private", str(image))
+
+    def test_catalog_reports_schema_source_and_only_explicit_rates_or_safe_shape(self):
+        from xfield_mcp import diagnostics
+
+        schema = contract()["maps"][MODEL]["schema"]
+        fixed = dict(currency="USD", unit="request", amount="0.10")
+        per_second = dict(currency="USD", unit="second", rates={"480p": "0.037", "720p": "0.081"})
+        conflicting = dict(currency="USD", unit="request", amount="0.11")
+        rows = [dict(id="nested", xfield=dict(input_schema=schema, price=fixed)),
+                dict(id="flat", input_schema=schema, tariff=per_second),
+                dict(id="both", input_schema=schema, xfield=dict(input_schema=schema, tariff=per_second), pricing=per_second),
+                dict(id="conflict", input_schema=schema, xfield=dict(input_schema={}, tariff=conflicting), pricing=fixed),
+                dict(id="unknown", input_schema=schema, xfield=dict(price={"amount": "private value", "private key": "hide"})),
+                dict(id="malformed", input_schema=schema, xfield=[]), dict(id="missing"),
+                dict(id="expired", input_schema=schema, price=dict(fixed, expires_at=10))]
+
+        class Transport:
+            def request(self, request, **kwargs):
+                return Reply(200, {"data": rows if request.path.endswith("image") else []})
+
+        image, _ = diagnostics.inspect_catalog(Adapter(Transport(), {}, (), (), lambda: 10))
+        models = {model["id"]: model for model in image["models"]}
+        self.assertNotIn("price", models["expired"])
+        self.assertTrue(models["expired"]["price_expired"])
+        self.assertEqual({id: model["schema_source"] for id, model in models.items()},
+                         dict(nested="xfield.input_schema", flat="input_schema", both="both", conflict="conflict",
+                              unknown="input_schema", malformed="invalid", missing="missing", expired="input_schema"))
+        self.assertEqual(models["conflict"]["state"], "invalid")
+        self.assertIsNone(models["conflict"]["schema"])
+        self.assertNotIn("price", models["conflict"])
+        self.assertEqual(models["nested"]["price"], dict(currency="USD", unit="request", rates={"": "0.10"}))
+        for id in ("flat", "both"):
+            self.assertEqual(models[id]["price"], per_second)
+        self.assertEqual(models["unknown"]["price_shape"], [dict(source="xfield.price", type="object",
+                                                                fields={"amount": "string"}, other_fields=1)])
+        self.assertNotIn("private", str(image))
+
+    def test_numeric_catalog_rates_preserve_exact_http_decimal_digits(self):
+        from xfield_mcp import diagnostics
+
+        body = b'{"data":[{"id":"decimal-price","pricing":{"currency":"USD","unit":"request","amount":0.10000000000000001}}]}'
+
+        class Response:
+            status = 200
+
+            def __init__(self):
+                self.headers = Message()
+                self.headers["Content-Length"] = str(len(body))
+
+            def getheader(self, name):
+                return self.headers.get(name)
+
+            def read(self, limit):
+                return body
+
+        @contextmanager
+        def exchange(*args, **kwargs):
+            yield Response()
+
+        transport = HTTPTransport(lambda: self.fail("no credential needed by the exchange double"))
+        with patch.object(transport, "_exchange", exchange):
+            image, _ = diagnostics.inspect_catalog(Adapter(transport, {}, (), (), lambda: 1))
+        self.assertEqual(image["models"][0]["price"]["rates"], {"": "0.10000000000000001"})
 
     def test_invalid_schema_does_not_hide_sibling_models_or_other_catalog(self):
         from xfield_mcp import diagnostics
@@ -161,14 +355,19 @@ class CatalogDiagnostic(unittest.TestCase):
     def test_groups_fail_independently_without_cache_fallback_or_mutation(self):
         from xfield_mcp import diagnostics
 
-        for response, expected in ((Reply(401, "private response"), "denied"), (Reply(403, {}), "denied"),
-                                   (Reply(503, {}), "error"), (Reply(200, {"data": {}}), "error"),
-                                   (Reply(200, {"data": [{"id": MODEL}, {"id": MODEL}]}), "error"),
-                                   (Reply(200, {"data": [{"id": "https://private.invalid"}]}), "error"),
-                                   (TimeoutError("private error"), "error")):
-            with self.subTest(expected=expected, response=type(response).__name__):
+        for response, expected, reason in ((Reply(401, "private response"), "denied", None), (Reply(403, {}), "denied", None),
+                                           (Reply(503, {}), "error", "server"), (Reply(200, {"data": {}}), "error", "invalid"),
+                                           (Reply(200, {"data": [{"id": MODEL}, {"id": MODEL}]}), "error", "invalid"),
+                                           (Reply(200, {"data": [{"id": "https://private.invalid"}]}), "error", "invalid"),
+                                           (TimeoutError("private error"), "error", "network"),
+                                           (Fault("UNSAFE_ROUTE", "private error"), "error", "route"),
+                                           (ValueError("unexpected internal error"), "error", None),
+                                           (RuntimeError("unexpected internal error"), "error", None)):
+            with self.subTest(state=expected, reason=reason, response=type(response).__name__):
+                calls = []
                 class Transport:
                     def request(self, request, **kwargs):
+                        calls.append(request.path)
                         if request.path.endswith("video"):
                             return Reply(200, {"data": []})
                         if isinstance(response, Exception):
@@ -178,44 +377,97 @@ class CatalogDiagnostic(unittest.TestCase):
                 adapter = Adapter(Transport(), {}, (), (), lambda: 1)
                 cached = {"image": (1, {MODEL: {}})}
                 adapter.cache.update(cached)
-                self.assertEqual(diagnostics.inspect_catalog(adapter), [dict(kind="image", state=expected, models=[]),
-                                 dict(kind="video", state="empty", models=[])])
+                group = dict(kind="image", state=expected, models=[])
+                if reason is not None:
+                    group["reason"] = reason
+                self.assertEqual(diagnostics.inspect_catalog(adapter), [group, dict(kind="video", state="empty", models=[])])
+                self.assertEqual(calls, ["/models?kind=image", "/models?kind=video"])
                 self.assertEqual(adapter.cache, cached)
 
-    def test_diagnostic_real_transport_does_not_follow_redirect(self):
+    def test_diagnostic_dns_failure_does_not_connect_or_retry(self):
         from xfield_mcp import diagnostics
 
-        class Redirect:
-            status = 302
+        transport = HTTPTransport(lambda: self.fail("key must not be read"), catalog_only=True)
+        adapter = Adapter(transport, {}, (), (), lambda: 1)
+        with (patch.object(socket, "getaddrinfo", return_value=[]) as dns,
+              patch.object(socket, "socket", side_effect=AssertionError("socket must not be created")) as connect):
+            groups = diagnostics.inspect_catalog(adapter)
+            self.assertEqual(groups, [dict(kind=kind, state="error", reason="dns", models=[])
+                                      for kind in ("image", "video")])
+            self.assertEqual(dns.call_count, 2)
+            with self.assertRaises(Fault) as error:
+                adapter.catalog("image", fresh=True)
+            self.assertEqual(error.exception.code, "CATALOG_UNAVAILABLE")
+            self.assertEqual(dns.call_count, 3)
+            connect.assert_not_called()
 
-            def __init__(self):
+    def test_diagnostic_real_transport_does_not_follow_redirect_or_expose_invalid_body(self):
+        from xfield_mcp import diagnostics
+
+        class Response:
+            def __init__(self, status, body, length):
+                self.status, self.body = status, body
                 self.headers = Message()
-                self.headers["Location"] = "https://private.invalid/redirect"
-                self.headers["Content-Length"] = "0"
+                if status == 302:
+                    self.headers["Location"] = "https://private.invalid/redirect"
+                self.headers["Content-Length"] = length
 
             def getheader(self, name):
                 return self.headers.get(name)
 
             def read(self, limit):
-                return b""
+                return self.body
 
         calls = []
 
         @contextmanager
         def exchange(host, method, target, **kwargs):
             calls.append((host, method, target, kwargs["body"]))
-            yield Redirect()
+            yield response
 
         transport = HTTPTransport(lambda: self.fail("no credential needed by the exchange double"))
         adapter = Adapter(transport, {}, (), (), lambda: 1)
-        with patch.object(transport, "_exchange", exchange):
-            self.assertEqual(diagnostics.inspect_catalog(adapter),
-                             [dict(kind=kind, state="error", models=[]) for kind in ("image", "video")])
-        self.assertEqual(calls, [(API.hostname, "GET", API.path + f"/models?kind={kind}", None)
-                                 for kind in ("image", "video")])
+        for response, reason in ((Response(302, b"", "0"), None), (Response(200, b"{private", "8"), "invalid"),
+                                 (Response(200, b"", "bad"), "invalid"), (Response(200, b"{}", "5"), "network")):
+            with self.subTest(status=response.status, reason=reason), patch.object(transport, "_exchange", exchange):
+                calls.clear()
+                fields = {} if reason is None else dict(reason=reason)
+                self.assertEqual(diagnostics.inspect_catalog(adapter),
+                                 [dict(kind=kind, state="error", models=[], **fields) for kind in ("image", "video")])
+                self.assertEqual(calls, [(API.hostname, "GET", API.path + f"/models?kind={kind}", None)
+                                         for kind in ("image", "video")])
 
 
 class LiveProfile(unittest.TestCase):
+    def test_local_verified_map_alone_is_not_a_payable_live_tariff(self):
+        from types import SimpleNamespace
+
+        profile = live.read_contract(canonical(contract()))
+        mapping = profile.maps[MODEL]
+        clock = mapping.tariff_expiry - 360
+        args = (MODEL, "image.generate", "synthetic offline fixture", {}, (),
+                lambda _: self.fail("no files in fixture"), "1", "USD")
+        pricing = dict(currency="USD", unit="request", rates={"": "0.10"})
+
+        class Transport:
+            def request(self, request, **kwargs):
+                self_method.assertEqual(request.method, "GET")
+                return Reply(200, {"data": [row]})
+
+        self_method = self
+        connection = SimpleNamespace(check_ready=lambda **kwargs: (profile, "fixture-revision"))
+        adapter = Adapter(Transport(), profile.maps, profile.allowed, (), lambda: clock, connection=connection)
+        for extra in ({}, {"pricing": False}, {"pricing": dict(pricing, currency="EUR")},
+                      {"pricing": dict(pricing, unit="second")}, {"pricing": dict(pricing, expires_at=clock)}):
+            with self.subTest(extra=extra):
+                row = dict(id=MODEL, input_schema=mapping.schema, **extra)
+                with self.assertRaises(Fault) as fault:
+                    adapter.prepare(*args)
+                self.assertEqual(fault.exception.code, "PRICE_UNAVAILABLE")
+        row = dict(id=MODEL, input_schema=mapping.schema, pricing=dict(pricing, expires_at=clock + 60))
+        _, _, _, amount, _, _, _, expiry = adapter.prepare(*args)
+        self.assertEqual((amount, expiry), ("0.10", clock + 60))
+
     def test_media_directory_collision_is_recoverable_before_provisioning(self):
         for name in ("inputs", "outputs"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
@@ -284,6 +536,18 @@ class LiveProfile(unittest.TestCase):
             live.read_contract(canonical(original))
         self.assertEqual(rejected.exception.code, "UNVERIFIED_PROFILE")
 
+    def test_local_maps_cannot_define_catalog_exclusions(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        for field in ("character", "characters", "loras", "webhook_url"):
+            with self.subTest(field=field):
+                profile = contract()
+                profile["allowed_models"] = [model]
+                spec = profile["maps"][model] = profile["maps"].pop(MODEL)
+                spec["schema"]["properties"][field] = dict(type="null", default=None)
+                with self.assertRaises(Fault) as rejected:
+                    live.read_contract(canonical(profile))
+                self.assertEqual(rejected.exception.code, "UNVERIFIED_PROFILE")
+
     def test_import_rejects_unbounded_shapes_and_nested_defaults(self):
         integer = {"type": "integer"}
         closed = dict(type="object", additionalProperties=False, properties={"steps": integer})
@@ -302,6 +566,8 @@ class LiveProfile(unittest.TestCase):
             "unbounded conjunction": {"allOf": [{"minLength": 1}, {"maxLength": 8}]},
             "nested image address": dict(closed, properties={"image_url": {"type": "string"}}),
             "nested webhook": dict(closed, properties={"webhook_url": {"type": "null"}}),
+            "nested character": dict(closed, properties={"character": {"type": "string"}}),
+            "nested LoRA": dict(type="array", items=dict(closed, properties={"loras": integer})),
             "nested default": nested_default,
             "default in item object": dict(type="array", items=nested_default),
             "default in alternative": {"oneOf": [dict(integer, default=12.0), {"const": "auto"}]},

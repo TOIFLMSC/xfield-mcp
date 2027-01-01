@@ -2,6 +2,7 @@
 import base64
 import json
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -9,20 +10,27 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from PIL import Image
 
+from tests.channel_acceptance import catalog_result, channel
 from tests.test_live import MODEL as LIVE_MODEL, contract
-from xfield_mcp import live, simulation, transport
+from xfield_mcp import live, panel, simulation, transport
 from xfield_mcp.adapter import ORIGIN, Adapter, Reply, Request
 from xfield_mcp.common import Fault, canonical
 from xfield_mcp.policy import Policy
-from xfield_mcp.transport import HTTPTransport, StrictResponse, require_public
+from xfield_mcp.transport import DNSFailure, HTTPTransport, InvalidHTTPResponse, InvalidJSONResponse, StrictResponse, TLSFailure
 
 HOST = simulation.HOST
 KEY = "test-only-bearer"
@@ -32,6 +40,240 @@ def loopback_only(event, args):
     if (event in ("socket.bind", "socket.connect") and args[1][0] != "127.0.0.1"
             or event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo")):
         raise AssertionError("HTTP acceptance forbids DNS and non-loopback TCP")
+
+
+class TLSRoutes(unittest.TestCase):
+    # A cold Windows runner can take several seconds for the first loopback handshake.
+    # These cases check authentication and wire data, not handshake latency.
+    tls_timeout = 10
+    endpoint = ("198.18.1.2", 443)
+    request = Request("GET", ORIGIN, "/models?kind=image")
+
+    @staticmethod
+    def dns_records():
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443))
+                for ip in ("198.18.1.2", "192.168.1.2")]
+
+    @contextmanager
+    def tls_route(self, *, trusted=True, peer_change=None, reply=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"):
+        with tempfile.TemporaryDirectory() as folder:
+            # An ephemeral certificate for synthetic tests only, never stored in the checkout.
+            key = ec.generate_private_key(ec.SECP256R1())
+            api_host = urlsplit(ORIGIN).hostname
+            now = datetime.now(timezone.utc)
+            name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, HOST)])
+            cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                    .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
+                    .not_valid_after(now + timedelta(minutes=5)).add_extension(x509.SubjectAlternativeName(
+                        [x509.DNSName(HOST), x509.DNSName(api_host)]), critical=False).sign(key, hashes.SHA256()))
+            pem = cert.public_bytes(serialization.Encoding.PEM)
+            chain = Path(folder) / "tls.pem"
+            chain.write_bytes(pem + key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                       serialization.NoEncryption()))
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(chain)
+            names = []
+            server.sni_callback = lambda _, name, _ctx: names.append(name)
+
+            with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as workers:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(self.tls_timeout)
+                local = listener.getsockname()
+
+                def receive():
+                    raw, _ = listener.accept()
+                    wire = bytearray()
+                    with raw:
+                        raw.settimeout(self.tls_timeout)
+                        try:
+                            with server.wrap_socket(raw, server_side=True) as stream:
+                                while b"\r\n\r\n" not in wire:
+                                    data = stream.recv(4096)
+                                    if not data:
+                                        break
+                                    wire.extend(data)
+                                if b"\r\n\r\n" in wire:
+                                    stream.sendall(reply)
+                        except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError):
+                            pass  # The client closes the fixture connection on TLS/peer rejection.
+                    return bytes(wire)
+
+                connect, getpeername = socket.socket.connect, socket.socket.getpeername
+                attempts = []
+
+                def connect_local(sock, address):
+                    attempts.append(address)
+                    self.assertEqual(address, self.endpoint)
+                    connect(sock, local)
+
+                def getpeer(sock):
+                    actual = getpeername(sock)
+                    if actual != local:
+                        return actual
+                    if peer_change == ("tls" if isinstance(sock, ssl.SSLSocket) else "tcp"):
+                        return "198.18.1.3", 443
+                    return self.endpoint
+
+                def load_trust(context):
+                    if trusted:
+                        context.load_verify_locations(cadata=pem.decode("ascii"))
+
+                # DNS and the transparent route are synthetic; TLS and HTTP bytes run on real loopback sockets.
+                with (patch.object(socket, "getaddrinfo", return_value=self.dns_records()) as dns,
+                      patch.object(socket.socket, "connect", connect_local), patch.object(socket.socket, "getpeername", getpeer),
+                      patch.object(ssl.SSLContext, "load_default_certs", load_trust)):
+                    incoming = workers.submit(receive)
+                    yield incoming, names, attempts, dns
+
+    def test_api_accepts_fake_ip_only_after_authenticated_tls(self):
+        with self.tls_route() as (incoming, names, attempts, dns):
+            def credential():
+                self.assertEqual(names, [urlsplit(ORIGIN).hostname])
+                return KEY
+
+            response = HTTPTransport(credential).request(self.request, timeout=self.tls_timeout)
+            self.assertEqual((response.status, response.data), (200, {}))
+            wire = incoming.result(3)
+            self.assertTrue(wire.startswith(b"GET /api/v1/models?kind=image HTTP/1.1\r\n"))
+            self.assertIn(f"\r\nAuthorization: Bearer {KEY}\r\n".encode(), wire)
+            self.assertEqual(attempts, [self.endpoint])
+            dns.assert_called_once_with(urlsplit(ORIGIN).hostname, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+
+    def test_delivery_does_not_authorize_or_follow_redirect_over_fake_ip(self):
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: https://outside.invalid/file\r\nContent-Length: 0\r\n\r\n"
+        with self.tls_route(reply=redirect) as (incoming, names, attempts, dns):
+            client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+            adapter = Adapter(client, {}, (), {HOST}, time.time)
+            with closing(adapter.download(f"https://{HOST}:443/image/sample?ticket=fixture", timeout=self.tls_timeout)) as response:
+                self.assertEqual(response.status, 302)
+            self.assertFalse(client.api_responded)
+            wire = incoming.result(3)
+            self.assertTrue(wire.startswith(b"GET /image/sample?ticket=fixture HTTP/1.1\r\n"))
+            self.assertNotIn(b"authorization:", wire.lower())
+            self.assertEqual(names, [HOST])
+            self.assertEqual(attempts, [self.endpoint])
+            dns.assert_called_once()
+
+    def test_delivery_probe_authenticates_tls_without_http_or_key(self):
+        with self.tls_route() as (incoming, names, attempts, dns):
+            client = HTTPTransport(lambda: self.fail("probe must not read the key"), catalog_only=True)
+            self.assertIsNone(client.probe_delivery(HOST, timeout=self.tls_timeout))
+            self.assertEqual(incoming.result(3), b"")
+            self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
+            dns.assert_called_once_with(HOST, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+
+    def test_probe_revoked_during_dns_never_connects(self):
+        revoked = threading.Event()
+
+        def resolve(*_args, **_kwargs):
+            revoked.set()
+            return self.dns_records()
+
+        client = HTTPTransport(lambda: self.fail("probe must not read the key"))
+        with (patch.object(socket, "getaddrinfo", side_effect=resolve) as dns,
+              patch.object(socket.socket, "connect") as connect):
+            with self.assertRaisesRegex(Fault, "SESSION_ENDED"):
+                client.probe_delivery(HOST, timeout=2, cancelled=revoked.is_set)
+            connect.assert_not_called()
+            dns.assert_called_once()
+
+    def test_probe_revoked_during_tcp_never_sends_tls_client_hello(self):
+        with self.tls_route() as (incoming, names, attempts, dns):
+            client = HTTPTransport(lambda: self.fail("probe must not read the key"))
+            with self.assertRaisesRegex(Fault, "SESSION_ENDED"):
+                client.probe_delivery(HOST, timeout=2, cancelled=lambda: bool(attempts))
+            self.assertEqual(incoming.result(3), b"")
+            self.assertEqual((names, attempts), ([], [self.endpoint]))
+            dns.assert_called_once()
+
+    def test_working_profile_rechecks_delivery_host_before_signed_get(self):
+        for failure_code in ("UNSAFE_DELIVERY", "UNVERIFIED_PROFILE", None):
+            with self.subTest(failure_code=failure_code), self.tls_route() as (incoming, names, attempts, dns):
+                reads = []
+
+                def contract():
+                    reads.append(tuple(names))
+                    if attempts and failure_code == "UNVERIFIED_PROFILE":
+                        raise Fault(failure_code)
+                    return SimpleNamespace(hosts=() if attempts and failure_code else {HOST})
+
+                client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+                adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=contract))
+                def download():
+                    return adapter.download(f"https://{HOST}/image/sample?ticket=fixture", timeout=self.tls_timeout,
+                                            before_send=lambda: failure_code is not None)
+
+                if failure_code:
+                    with self.assertRaisesRegex(Fault, failure_code):
+                        download()
+                    self.assertEqual(reads, [(), (HOST,)])
+                else:
+                    self.assertIsNone(download())  # The original before_send still vetoes dispatch.
+                self.assertEqual(incoming.result(3), b"")
+                self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
+                dns.assert_called_once()
+
+    def test_api_marks_response_before_validating_catalog_body(self):
+        for payload, expected in ((b"429 Too Many Requests\r\nContent-Length: 0\r\n\r\n", 429),
+                                  (b"200 OK\r\nContent-Length: 1\r\n\r\n{", InvalidJSONResponse),
+                                  (b"200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", InvalidHTTPResponse)):
+            with self.subTest(expected=expected), self.tls_route(reply=b"HTTP/1.1 " + payload) as (incoming, *_):
+                client = HTTPTransport(lambda: KEY, catalog_only=True)
+                if expected == 429:
+                    self.assertEqual(client.request(self.request, timeout=self.tls_timeout).status, 429)
+                else:
+                    with self.assertRaises(expected):
+                        client.request(self.request, timeout=self.tls_timeout)
+                self.assertTrue(client.api_responded)
+                self.assertTrue(incoming.result(3).startswith(b"GET /api/v1/models?kind=image HTTP/1.1\r\n"))
+
+    def test_untrusted_certificate_and_peer_changes_block_api_before_http(self):
+        for trusted, peer_change, error in ((False, None, TLSFailure), (True, "tcp", Fault), (True, "tls", Fault)):
+            with (self.subTest(trusted=trusted, peer_change=peer_change),
+                  self.tls_route(trusted=trusted, peer_change=peer_change) as route):
+                incoming, names, attempts, dns = route
+                client = HTTPTransport(lambda: self.fail("route must be rejected before retrieving the key"))
+                with self.assertRaises(error) as failure:
+                    client.request(self.request, timeout=self.tls_timeout, before_send=lambda: self.fail("must not dispatch"))
+                if peer_change:
+                    self.assertEqual(failure.exception.code, "UNSAFE_ROUTE")
+                self.assertEqual(incoming.result(3), b"")
+                self.assertEqual(names, [] if peer_change == "tcp" else [urlsplit(ORIGIN).hostname])
+                self.assertEqual(attempts, [self.endpoint])
+                dns.assert_called_once()
+
+    def test_wrong_certificate_hostname_blocks_delivery_probe(self):
+        with self.tls_route() as (incoming, names, attempts, dns):
+            host = "other-fixture.invalid"
+            client = HTTPTransport(lambda: self.fail("probe must not read the key"))
+            with self.assertRaises(TLSFailure):
+                client.probe_delivery(host, timeout=self.tls_timeout)
+            self.assertEqual(incoming.result(3), b"")
+            self.assertEqual((names, attempts), ([host], [self.endpoint]))
+            dns.assert_called_once()
+
+    def test_dns_failure_is_distinct_and_prevents_connect(self):
+        client = HTTPTransport(lambda: self.fail("DNS failure must not read the key"))
+        malformed = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("other.invalid", 443))]
+        for result in ([], malformed, socket.gaierror("synthetic failure")):
+            with (self.subTest(result=result), patch.object(socket, "getaddrinfo", side_effect=[result]) as dns,
+                  patch.object(socket.socket, "connect") as connect):
+                with self.assertRaises(DNSFailure):
+                    client.request(self.request, timeout=2)
+                dns.assert_called_once()
+                connect.assert_not_called()
+
+    def test_tcp_failure_is_not_dns_or_tls_and_does_not_fall_back(self):
+        client = HTTPTransport(lambda: self.fail("TCP failure must not read the key"))
+        with (patch.object(socket, "getaddrinfo", return_value=self.dns_records()) as dns,
+              patch.object(socket.socket, "connect", side_effect=ConnectionRefusedError) as connect):
+            with self.assertRaises(OSError) as failure:
+                client.request(self.request, timeout=2)
+            self.assertIs(type(failure.exception), OSError)
+            self.assertFalse(client.api_responded)
+            connect.assert_called_once_with(self.endpoint)
+            dns.assert_called_once()
 
 
 class LocalTransport(unittest.TestCase):
@@ -129,12 +371,104 @@ class LocalTransport(unittest.TestCase):
             with self.assertRaisesRegex(Fault, "UNSAFE_ROUTE"):
                 reader.request(Request(method, ORIGIN, path), timeout=2)
         with self.assertRaisesRegex(Fault, "UNSAFE_ROUTE"):
-            reader.download("https://delivery.invalid/image/sample", check_peer=lambda _: True, timeout=2)
+            reader.download("https://delivery.invalid/image/sample", timeout=2)
         self.assertFalse(self.calls)
         result = inspect_catalog(Adapter(reader, {}, (), (), time.time))
         self.assertEqual([row["state"] for row in result], ["ok", "ok"])
         self.assertEqual(self.calls, [("GET", f"/api/v1/models?kind={kind}", f"Bearer {KEY}", b"")
                                       for kind in ("image", "video")])
+
+    def test_catalog_key_mutation_is_excluded_only_until_request_is_written(self):
+        writing, allow_write = threading.Event(), threading.Event()
+        received, awaiting_response, allow_response = threading.Event(), threading.Event(), threading.Event()
+        send_request = transport._DeadlineConnection.request
+        get_response = transport._DeadlineConnection.getresponse
+        respond = self.remote.request
+
+        def pause_before_write(connection, method, target, **kwargs):
+            writing.set()  # HTTP transport has finished its old before_send callback here.
+            if not allow_write.wait(5):
+                raise TimeoutError
+            return send_request(connection, method, target, **kwargs)
+
+        def wait_for_response(connection):
+            awaiting_response.set()  # The client has returned from the write and entered the read phase.
+            return get_response(connection)
+
+        def pause_before_response(request, **kwargs):
+            received.set()  # The loopback server has parsed the GET; no response bytes sent yet.
+            if not allow_response.wait(5):
+                raise TimeoutError
+            return respond(request, **kwargs)
+
+        def loopback_transport(credential, **kwargs):
+            return HTTPTransport(credential, loopback_port=self.transport.loopback_port, **kwargs)
+
+        with (patch.object(live, "state_path", return_value=self.root.resolve() / "uncreated-profile"),
+              patch.object(transport, "HTTPTransport", loopback_transport),
+              patch.object(transport._DeadlineConnection, "request", pause_before_write),
+              patch.object(transport._DeadlineConnection, "getresponse", wait_for_response),
+              patch.object(self.remote, "request", pause_before_response),
+              panel.Panel(None, catalog_mode="live") as instance,
+              channel(instance) as (send, receive), channel(instance) as (other, read)):
+            send("view")
+            send("save_key", revision=receive()["connection"]["revision"], key=KEY)
+            saved = receive()
+            self.assertEqual(saved["state"], "saved")
+            revision = saved["connection"]["revision"]
+            send("catalog", revision=revision)
+            self.assertEqual(receive()["state"], "pending")
+            try:
+                self.assertTrue(writing.wait(3))
+                other("delete_key", revision=revision)
+                during_write = read()["state"]
+                self.assertFalse(self.calls)
+                allow_write.set()
+                self.assertTrue(received.wait(3))
+                self.assertTrue(awaiting_response.wait(3))
+                other("delete_key", revision=revision)
+                during_response = read()["state"]
+            finally:
+                allow_write.set()
+                allow_response.set()
+            self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="changed", catalogs=[]))
+        self.assertEqual([(method, path) for method, path, _, _ in self.calls], [("GET", "/api/v1/models?kind=image")])
+        self.assertEqual((during_write, during_response), ("busy", "deleted"))
+
+    def test_catalog_key_can_change_during_connect_without_sending_old_get(self):
+        connecting, allow_connect = threading.Event(), threading.Event()
+        endpoint = "127.0.0.1", self.transport.loopback_port
+        connect = socket.socket.connect
+
+        def pause_connect(sock, address):
+            if address == endpoint:
+                connecting.set()
+                if not allow_connect.wait(5):
+                    raise TimeoutError
+            return connect(sock, address)
+
+        def loopback_transport(credential, **kwargs):
+            return HTTPTransport(credential, loopback_port=endpoint[1], **kwargs)
+
+        with (patch.object(live, "state_path", return_value=self.root.resolve() / "uncreated-profile"),
+              patch.object(transport, "HTTPTransport", loopback_transport), patch.object(socket.socket, "connect", pause_connect),
+              panel.Panel(None, catalog_mode="live") as instance,
+              channel(instance) as (send, receive), channel(instance) as (other, read)):
+            send("view")
+            send("save_key", revision=receive()["connection"]["revision"], key=KEY)
+            saved = receive()
+            self.assertEqual(saved["state"], "saved")
+            revision = saved["connection"]["revision"]
+            send("catalog", revision=revision)
+            self.assertEqual(receive()["state"], "pending")
+            try:
+                self.assertTrue(connecting.wait(3))
+                other("delete_key", revision=revision)
+                self.assertEqual(read()["state"], "deleted")
+            finally:
+                allow_connect.set()
+            self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="changed", catalogs=[]))
+        self.assertFalse(self.calls)
 
     def test_four_routes_one_post_each_id_and_binary_delivery(self):
         routes = [("krea2-gonzalomo-v4-snapshot", []), ("test-qwen-edit", ["blue.png", "red.png"]),
@@ -340,6 +674,37 @@ class LocalTransport(unittest.TestCase):
         self.assertEqual(second.call("cancel", {"job_id": jid})["state"], "CANCEL_REQUESTED")
         self.assertEqual(self.call("cancel", job_id=jid)["state"], "CANCEL_REQUESTED")
         self.assertEqual(self.remote.count("PUT"), 1)
+
+    def test_new_tariff_before_first_write_stops_reserved_post(self):
+        model = "krea2-gonzalomo-v4-snapshot"
+        plan = self.prepare(model, "original price")
+        self.assertTrue(self.consent.review(plan["plan_id"], lambda _: True))
+        ready, resume = threading.Event(), threading.Event()
+        send = transport._DeadlineConnection.send
+
+        def pause_headers(connection, data):
+            if data.startswith(b"POST "):
+                ready.set()
+                self.assertTrue(resume.wait(10))
+            return send(connection, data)
+
+        with patch.object(transport._DeadlineConnection, "send", pause_headers), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.call, "submit", plan_id=plan["plan_id"])
+            try:
+                self.assertTrue(ready.wait(5))
+                reply = self.remote._catalog("/models?kind=image")
+                row = next(item for item in reply.data["data"] if item["id"] == model)
+                row["pricing"]["request"] = "0.11"
+                self.remote.replies["GET", "/models?kind=image"] = reply
+                self.assertEqual(self.prepare(model, "new price")["state"], "PRICE_UNAVAILABLE")
+            finally:
+                resume.set()
+            result = pending.result(timeout=5)
+        self.assertFalse(any(method == "POST" for method, *_ in self.calls))
+        self.assertEqual(result["state"], "NOT_SENT")
+        self.assertEqual(self.call("submit", plan_id=plan["plan_id"]), result)
+        budget = self.app.journal.budget()
+        self.assertEqual((budget["active"], budget["reserved"], budget["uncertain"]), (0, 0, 0))
 
     def test_post_deadline_in_before_send_is_not_dispatched(self):
         plan = self.prepare("krea2-gonzalomo-v4-snapshot", "expired paid dispatch")
@@ -574,17 +939,6 @@ finally:
         self.assertEqual(self.call("submit", plan_id=plan["plan_id"]), result)
         self.assertEqual(self.app.journal.budget()["uncertain"], 10)
         self.assertEqual(self.remote.count("POST"), 2)
-
-    def test_rejects_special_ips_without_connect_or_dns_fallback(self):
-        for ip in ("127.0.0.1", "198.18.1.2", "::ffff:198.19.2.3", "fc00::1", "224.0.0.1", "2002:7f00:1::1"):
-            with self.subTest(ip=ip), self.assertRaises(Fault):
-                require_public(ip)
-        transport = HTTPTransport(lambda: KEY)
-        with patch.object(socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.2", 443))]), \
-             patch.object(socket, "socket") as connect:
-            with self.assertRaises(Fault):
-                transport.request(Request("GET", ORIGIN, "/models?kind=image"), timeout=1)
-            connect.assert_not_called()
 
     def test_delivery_rechecks_cycle_after_connect_before_the_file_get(self):
         model = "krea2-gonzalomo-v4-snapshot"

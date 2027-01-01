@@ -99,9 +99,11 @@ def _image(stream):
     return result
 
 
-def read_reference(root, name):
+def read_reference(root, name, *, video=False, expected_sha256=None):
     parts = relative_parts(name)
     try:
+        if video and Path(parts[-1]).suffix.lower() != ".mp4":
+            raise ValueError
         with ExitStack() as stack:
             stack.enter_context(pinned_directory(root))
             parent = root
@@ -114,14 +116,18 @@ def read_reference(root, name):
                 raise ValueError
             with _stream(handle, "rb") as stream:
                 data = stream.read(INPUT_LIMIT + 1)
-            if len(data) != size:
+            if len(data) != size or expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
                 raise ValueError
-            return _image(io.BytesIO(data))[0], data
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            stream = io.BytesIO(data)
+            if video:
+                mp4_frame(stream, size)
+                return "video/mp4", data
+            return _image(stream)[0], data
+    except (OSError, ValueError, SyntaxError, av.error.FFmpegError, Image.DecompressionBombError):
         raise Fault("UNSAFE_FILE", "Референс недоступен, небезопасен или имеет неподдержанный формат.") from None
 
 
-def _mp4(stream, size):
+def _mp4_header(stream, size):
     prefix = stream.read(16)
     brand_box = int.from_bytes(prefix[:4], "big")
     if (len(prefix) < 16 or prefix[4:8] != b"ftyp" or not 16 <= brand_box <= min(size, 4096)
@@ -132,8 +138,37 @@ def _mp4(stream, size):
             compatible[i:i + 4] == b"qt  " or compatible[i:i + 2] == b"3g" for i in range(0, len(compatible), 4)):
         raise ValueError
     stream.seek(0)
+
+
+MP4_OPTIONS = {"enable_drefs": "0", "use_absolute_path": "0", "protocol_whitelist": ""}
+
+
+def mp4_frame(stream, size):
+    """Decode one frame from a bounded local byte stream; never follow media links."""
+    _mp4_header(stream, size)
+    with av.open(stream, format="mp4", options={**MP4_OPTIONS, "probesize": "1048576",
+                                               "analyzeduration": "1000000"}) as container:
+        video, = container.streams.video
+        if not 0 < video.width * video.height <= PIXELS:
+            raise ValueError
+        video.thread_count = 1
+        video.codec_context.options = {"max_pixels": str(PIXELS)}
+        total = 0
+        for count, packet in enumerate(container.demux(video)):
+            total += packet.size
+            if count >= 64 or total > 16 * 1024**2:
+                break
+            for frame in packet.decode():
+                if not 0 < frame.width * frame.height <= PIXELS:
+                    raise ValueError
+                return frame
+    raise ValueError
+
+
+def _mp4(stream, size):
+    _mp4_header(stream, size)
     # Force the demuxer and disable external data references. Only the pinned file object is supplied.
-    with av.open(stream, format="mp4", options={"enable_drefs": "0", "use_absolute_path": "0", "protocol_whitelist": ""}) as container:
+    with av.open(stream, format="mp4", options=MP4_OPTIONS) as container:
         if len(container.streams.video) != 1:
             raise ValueError
         video = container.streams.video[0]
