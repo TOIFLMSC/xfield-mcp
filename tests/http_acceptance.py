@@ -43,6 +43,9 @@ def loopback_only(event, args):
 
 
 class TLSRoutes(unittest.TestCase):
+    # A cold Windows runner can take several seconds for the first loopback handshake.
+    # These cases check authentication and wire data, not handshake latency.
+    tls_timeout = 10
     endpoint = ("198.18.1.2", 443)
     request = Request("GET", ORIGIN, "/models?kind=image")
 
@@ -75,14 +78,14 @@ class TLSRoutes(unittest.TestCase):
             with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as workers:
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
-                listener.settimeout(3)
+                listener.settimeout(self.tls_timeout)
                 local = listener.getsockname()
 
                 def receive():
                     raw, _ = listener.accept()
                     wire = bytearray()
                     with raw:
-                        raw.settimeout(3)
+                        raw.settimeout(self.tls_timeout)
                         try:
                             with server.wrap_socket(raw, server_side=True) as stream:
                                 while b"\r\n\r\n" not in wire:
@@ -129,7 +132,7 @@ class TLSRoutes(unittest.TestCase):
                 self.assertEqual(names, [urlsplit(ORIGIN).hostname])
                 return KEY
 
-            response = HTTPTransport(credential).request(self.request, timeout=2)
+            response = HTTPTransport(credential).request(self.request, timeout=self.tls_timeout)
             self.assertEqual((response.status, response.data), (200, {}))
             wire = incoming.result(3)
             self.assertTrue(wire.startswith(b"GET /api/v1/models?kind=image HTTP/1.1\r\n"))
@@ -142,7 +145,7 @@ class TLSRoutes(unittest.TestCase):
         with self.tls_route(reply=redirect) as (incoming, names, attempts, dns):
             client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
             adapter = Adapter(client, {}, (), {HOST}, time.time)
-            with closing(adapter.download(f"https://{HOST}:443/image/sample?ticket=fixture", timeout=2)) as response:
+            with closing(adapter.download(f"https://{HOST}:443/image/sample?ticket=fixture", timeout=self.tls_timeout)) as response:
                 self.assertEqual(response.status, 302)
             self.assertFalse(client.api_responded)
             wire = incoming.result(3)
@@ -155,7 +158,7 @@ class TLSRoutes(unittest.TestCase):
     def test_delivery_probe_authenticates_tls_without_http_or_key(self):
         with self.tls_route() as (incoming, names, attempts, dns):
             client = HTTPTransport(lambda: self.fail("probe must not read the key"), catalog_only=True)
-            self.assertIsNone(client.probe_delivery(HOST, timeout=2))
+            self.assertIsNone(client.probe_delivery(HOST, timeout=self.tls_timeout))
             self.assertEqual(incoming.result(3), b"")
             self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
             dns.assert_called_once_with(HOST, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
@@ -198,7 +201,7 @@ class TLSRoutes(unittest.TestCase):
                 client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
                 adapter = Adapter(client, {}, (), (), time.time, connection=SimpleNamespace(contract=contract))
                 def download():
-                    return adapter.download(f"https://{HOST}/image/sample?ticket=fixture", timeout=2,
+                    return adapter.download(f"https://{HOST}/image/sample?ticket=fixture", timeout=self.tls_timeout,
                                             before_send=lambda: failure_code is not None)
 
                 if failure_code:
@@ -218,10 +221,10 @@ class TLSRoutes(unittest.TestCase):
             with self.subTest(expected=expected), self.tls_route(reply=b"HTTP/1.1 " + payload) as (incoming, *_):
                 client = HTTPTransport(lambda: KEY, catalog_only=True)
                 if expected == 429:
-                    self.assertEqual(client.request(self.request, timeout=2).status, 429)
+                    self.assertEqual(client.request(self.request, timeout=self.tls_timeout).status, 429)
                 else:
                     with self.assertRaises(expected):
-                        client.request(self.request, timeout=2)
+                        client.request(self.request, timeout=self.tls_timeout)
                 self.assertTrue(client.api_responded)
                 self.assertTrue(incoming.result(3).startswith(b"GET /api/v1/models?kind=image HTTP/1.1\r\n"))
 
@@ -232,7 +235,7 @@ class TLSRoutes(unittest.TestCase):
                 incoming, names, attempts, dns = route
                 client = HTTPTransport(lambda: self.fail("route must be rejected before retrieving the key"))
                 with self.assertRaises(error) as failure:
-                    client.request(self.request, timeout=2, before_send=lambda: self.fail("must not dispatch"))
+                    client.request(self.request, timeout=self.tls_timeout, before_send=lambda: self.fail("must not dispatch"))
                 if peer_change:
                     self.assertEqual(failure.exception.code, "UNSAFE_ROUTE")
                 self.assertEqual(incoming.result(3), b"")
@@ -245,7 +248,7 @@ class TLSRoutes(unittest.TestCase):
             host = "other-fixture.invalid"
             client = HTTPTransport(lambda: self.fail("probe must not read the key"))
             with self.assertRaises(TLSFailure):
-                client.probe_delivery(host, timeout=2)
+                client.probe_delivery(host, timeout=self.tls_timeout)
             self.assertEqual(incoming.result(3), b"")
             self.assertEqual((names, attempts), ([host], [self.endpoint]))
             dns.assert_called_once()
