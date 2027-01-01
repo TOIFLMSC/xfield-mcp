@@ -3,26 +3,34 @@ import base64
 import json
 import socket
 import struct
+import subprocess
 import sys
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import win32file
+
 from tests.manual_acceptance import loopback_only, until
 from tests.test_contract import QWEN, Rig
-from xfield_mcp import panel, server, tray
+from xfield_mcp import live, panel, server, tray
 from xfield_mcp.adapter import Reply
+from xfield_mcp.common import Fault
 
 
 @contextmanager
 def channel(server, *, raw_socket=False, authorize=True):
-    with socket.create_connection(("127.0.0.1", server.server_port), timeout=3) as sock, sock.makefile("rb") as stream:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock, sock.makefile("rb") as stream:
+        sock.settimeout(3)
+        sock.connect(("127.0.0.1", server.server_port))
         key = base64.b64encode(bytes(16)).decode()
         sock.sendall((f"GET /channel HTTP/1.1\r\nHost: {server.host}\r\nOrigin: {server.origin}\r\n"
                       f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -69,44 +77,415 @@ def catalog_result(send, receive):
     return until(poll, seconds=4)
 
 
+class CatalogStorage(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        local = Path(temp.name).resolve()
+        state = local / "uncreated-profile"
+        self.logical = state.with_name(state.name + ".catalog.dpapi")
+        self.physical = (local / "Packages" / "com.ampcode.amp.windows_esf86pvatrydm" / "LocalCache" / "Local"
+                         / self.logical.name)
+        self.physical.parent.mkdir(parents=True)
+        self.enterContext(patch.object(live, "state_path", return_value=state))
+
+    def redirect_open(self, target, *, report=None):
+        create = win32file.CreateFile
+        final = win32file.GetFinalPathNameByHandle
+        observed = set()
+
+        def open_file(path, *args):
+            if Path(path) == self.logical:
+                handle = create(str(target), *args)
+                if report is not None:
+                    observed.add(handle)
+                return handle
+            return create(path, *args)
+
+        def final_path(handle, *args):
+            if handle in observed:
+                return "\\\\?\\" + str(report)
+            return final(handle, *args)
+
+        self.enterContext(patch.object(win32file, "CreateFile", open_file))
+        if report is not None:
+            self.enterContext(patch.object(win32file, "GetFinalPathNameByHandle", final_path))
+
+    def test_exact_amp_redirection_persists_rotates_and_deletes(self):
+        connection = live.CatalogConnection()
+        initial = connection.status()
+        self.redirect_open(self.physical)
+        create = win32file.CreateFile
+
+        def first_redirect(path, *args):
+            path = Path(path)
+            if path.parent == self.logical.parent and path.name.startswith(".pending-"):
+                path = self.physical.parent / path.name
+            return create(str(path), *args)
+
+        # Windows redirects the creation of the first temporary file, before the final leaf exists.
+        with patch.object(win32file, "CreateFile", first_redirect):
+            outcome, saved = connection.save_key(initial["revision"], "fixture-first")
+        self.assertEqual((outcome, saved["state"]), ("saved", "saved"))
+        with self.assertRaisesRegex(OSError, "unsafe Windows file handle"), live.pinned(self.logical):
+            self.fail("The shared pin must still reject virtualized paths")
+        reopened = live.CatalogConnection()
+        self.assertEqual(reopened.status(), saved)
+        self.assertEqual(reopened.credential(saved["revision"]), "fixture-first")
+        outcome, rotated = reopened.save_key(saved["revision"], "fixture-second")
+        self.assertEqual((outcome, rotated["state"]), ("saved", "saved"))
+        self.assertNotEqual(rotated["revision"], saved["revision"])
+        self.assertFalse(self.logical.exists())
+        with self.assertRaises(Fault):
+            connection.credential(saved["revision"])
+        self.assertEqual(connection.credential(rotated["revision"]), "fixture-second")
+        outcome, deleted = connection.delete_key(rotated["revision"])
+        self.assertEqual((outcome, deleted["state"]), ("deleted", "empty"))
+        self.assertNotEqual(deleted, initial)
+        self.assertEqual(live.CatalogConnection().status(), deleted)
+
+    def test_write_cannot_acknowledge_an_unobserved_revision(self):
+        connection = live.CatalogConnection()
+        _, saved = connection.save_key(connection.status()["revision"], "fixture-original")
+        self.assertEqual(saved["state"], "saved")
+        with patch.object(live, "_rename_catalog", return_value=None):
+            self.assertEqual(connection.save_key(saved["revision"], "fixture-rotation"), ("error", saved))
+            self.assertEqual(connection.delete_key(saved["revision"]), ("error", saved))
+        self.assertEqual(connection.credential(saved["revision"]), "fixture-original")
+
+    def test_readback_failure_after_rename_does_not_report_success(self):
+        connection = live.CatalogConnection()
+        _, saved = connection.save_key(connection.status()["revision"], "fixture-original")
+        replace_file = live._rename_catalog
+        renamed = False
+        create = win32file.CreateFile
+
+        def replace(source, target, **kwargs):
+            nonlocal renamed
+            replace_file(source, target, **kwargs)
+            renamed = True
+
+        def open_file(path, *args):
+            if renamed and Path(path) == self.logical:
+                raise PermissionError  # The write ran, but the new leaf cannot be verified.
+            return create(path, *args)
+
+        with patch.object(live, "_rename_catalog", replace), patch.object(win32file, "CreateFile", open_file):
+            outcome, observed = connection.delete_key(saved["revision"])
+            self.assertEqual((outcome, observed["state"]), ("error", "unavailable"))
+        self.assertTrue(renamed)
+        self.assertEqual(live.CatalogConnection().status()["state"], "empty")
+
+    def test_absent_logical_leaf_does_not_open_cache_file(self):
+        self.physical.write_bytes(b"synthetic unused container")
+        with patch.object(win32file, "CreateFile", wraps=win32file.CreateFile) as create:
+            self.assertEqual(live.CatalogConnection().status()["state"], "empty")
+        self.assertNotIn(self.physical, [Path(args[0]) for args, _ in create.call_args_list])
+
+    def test_new_temp_never_receives_bytes_in_an_unverified_directory(self):
+        alternate = self.logical.parent / "unexpected"
+        alternate.mkdir()
+        for parent in (alternate, self.physical.parent):
+            with self.subTest(allowed_name=parent == self.physical.parent):
+                connection = live.CatalogConnection()
+                create, open_file = win32file.CreateFile, Path.open
+                info = win32file.GetFileInformationByHandle
+
+                def redirect(path, *args):
+                    path = Path(path)
+                    if path.parent == self.logical.parent and path.name.startswith(".pending-"):
+                        path = parent / path.name
+                    return create(str(path), *args)
+
+                def redirect_old(path, mode="r", *args, **kwargs):
+                    if mode == "xb" and path.parent == self.logical.parent:
+                        path = parent / path.name
+                    return open_file(path, mode, *args, **kwargs)
+
+                def unsafe_ancestor(handle):
+                    result = info(handle)
+                    if Path(win32file.GetFinalPathNameByHandle(handle, 0)[4:]) == self.physical.parent.parent:
+                        return (result[0] | 0x400, *result[1:])
+                    return result
+
+                revision = connection.status()["revision"]
+                with (patch.object(win32file, "CreateFile", redirect), patch.object(Path, "open", redirect_old),
+                      patch.object(win32file, "GetFileInformationByHandle", unsafe_ancestor),
+                      patch.object(live.os, "fsync", wraps=live.os.fsync) as flush):
+                    self.assertEqual(connection.save_key(revision, "synthetic-fixture")[0], "error")
+                    flush.assert_not_called()
+                self.assertFalse(self.logical.exists())
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def test_unexpected_final_path_is_not_followed(self):
+        other = self.physical.parent / "a-different-file.dpapi"
+        other.write_bytes(b"synthetic bytes")
+        self.redirect_open(other)
+        self.assertEqual(live.CatalogConnection().status()["state"], "unavailable")
+
+    def test_expected_final_path_with_mismatched_identity_is_rejected(self):
+        other = self.physical.parent / "different-object.dpapi"
+        other.write_bytes(b"synthetic bytes")
+        self.physical.write_bytes(other.read_bytes())
+        self.redirect_open(other, report=self.physical)
+        self.assertEqual(live.CatalogConnection().status()["state"], "unavailable")
+
+    def test_cache_hardlink_is_rejected(self):
+        self.physical.write_bytes(b"synthetic bytes")
+        (self.physical.parent / "linked-file.dpapi").hardlink_to(self.physical)
+        self.redirect_open(self.physical)
+        self.assertEqual(live.CatalogConnection().status()["state"], "unavailable")
+
+    def test_cache_reparse_ancestor_is_rejected(self):
+        self.physical.write_bytes(b"synthetic bytes")
+        self.redirect_open(self.physical)
+        file_info = win32file.GetFileInformationByHandle
+
+        def reparse_ancestor(handle):
+            info = file_info(handle)
+            if Path(win32file.GetFinalPathNameByHandle(handle, 0)[4:]) == self.physical.parent.parent:
+                return (info[0] | 0x400, *info[1:])
+            return info
+
+        with patch.object(win32file, "GetFileInformationByHandle", reparse_ancestor):
+            self.assertEqual(live.CatalogConnection().status()["state"], "unavailable")
+
+
 class CatalogOnly(unittest.TestCase):
-    def test_disconnected_prompt_closes_before_another_tab_can_enter_a_key(self):
-        opened, destroyed, stop = Event(), Event(), Event()
-        dialogs = []
-        wait_visible = tray.simpledialog.Dialog.wait_visibility
+    @contextmanager
+    def isolated_state(self):
+        with TemporaryDirectory() as temp:
+            state = Path(temp).resolve() / "working-profile"
+            with patch.object(live, "state_path", return_value=state):
+                yield state
+            self.assertFalse(state.exists())
 
-        def observe(dialog):
-            dialog.attributes("-alpha", 0)
-            wait_visible(dialog)
-            dialogs.append(dialog)
-            if len(dialogs) == 1:
-                dialog.bind("<Destroy>", lambda event: destroyed.set() if event.widget == dialog else None)
-                opened.set()
-            else:
-                dialog.after(50, dialog.cancel)
+    def test_catalog_unavailability_before_read_and_before_delivery(self):
+        for stage in ("before", "delivery"):
+            for failure in ("file", "mutex"):
+                with self.subTest(stage=stage, failure=failure), self.isolated_state():
+                    synthetic = server.simulation.SyntheticTransport(None)
+                    with (patch("xfield_mcp.transport.HTTPTransport", return_value=synthetic) as factory,
+                          panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive)):
+                        connection = instance.catalog_connection
+                        _, saved = connection.save_key(connection.status()["revision"], "W6q0rX9zgK2L")
+                        if stage == "delivery":
+                            send("catalog", revision=saved["revision"])
+                            self.assertEqual(receive()["state"], "pending")
+                            instance.catalog_worker.submit(lambda: None).result(timeout=3)
+                        failure_patch = (patch.object(connection, "_open_leaf", side_effect=PermissionError)
+                                         if failure == "file" else patch.object(live.win32event, "WaitForSingleObject",
+                                                                                 return_value=live.win32event.WAIT_TIMEOUT))
+                        with failure_patch as failed:
+                            if stage == "before":
+                                send("catalog", revision=saved["revision"])
+                                self.assertEqual(receive()["state"], "pending")
+                            self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="unavailable", catalogs=[]))
+                            failed.assert_called_once()
+                        self.assertEqual(factory.call_count, int(stage == "delivery"))
+                        send("catalog_status")
+                        self.assertEqual(receive()["state"], "cancelled")
 
-        def menu(_, actions, ready):
-            ready.put(0)
-            try:
-                with channel(instance) as (send, receive):
-                    send("catalog")
-                    self.assertEqual(receive()["state"], "pending")
-                    self.assertTrue(opened.wait(3))
-                self.assertTrue(destroyed.wait(3))
-                until(lambda: not instance.catalog_busy.locked(), seconds=2)
-                with channel(instance) as (send, receive):
-                    send("catalog")
-                    self.assertEqual(receive()["state"], "pending")
-                    self.assertEqual(catalog_result(send, receive)["state"], "cancelled")
-            finally:
-                stop.set()
+    def test_transient_storage_failure_during_catalog_does_not_attempt_another_get(self):
+        with self.isolated_state(), panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive):
+            connection = instance.catalog_connection
+            _, saved = connection.save_key(connection.status()["revision"], "E3m9Yp5dQz8r")
+            open_leaf = connection._open_leaf
+            reads, writes = [], []
 
-        with (patch("xfield_mcp.transport.HTTPTransport") as transport, patch.object(tray, "_menu", menu),
-              patch.object(tray.os, "startfile"), patch.object(tray.simpledialog.Dialog, "wait_visibility", observe),
-              panel.Panel(None, catalog_mode="live") as instance):
-            tray.run_tray(instance, stop, None)
-            self.assertEqual(len(dialogs), 2)
+            def fail_once(parents):
+                reads.append(None)
+                if len(reads) == 2:
+                    raise PermissionError
+                return open_leaf(parents)
+
+            def factory(credential, *, catalog_only, catalog_credential_guard):
+                def request(req, **kwargs):
+                    credential()
+                    with catalog_credential_guard():
+                        writes.append(req.path)
+                return SimpleNamespace(request=request)
+
+            with (patch.object(connection, "_open_leaf", fail_once),
+                  patch("xfield_mcp.transport.HTTPTransport", factory)):
+                send("catalog", revision=saved["revision"])
+                self.assertEqual(receive()["state"], "pending")
+                self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="unavailable", catalogs=[]))
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(writes, [])
+
+    def test_connection_persists_without_profile_and_rejects_stale_tabs(self):
+        key = "fixture-standalone-credential"
+        with self.isolated_state() as state, patch("xfield_mcp.transport.HTTPTransport") as transport:
+            with (panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive),
+                  channel(instance) as (other, read)):
+                send("view")
+                view = receive()
+                self.assertIn("connection", view)
+                empty = view["connection"]
+                self.assertEqual(empty["state"], "empty")
+                self.assertIsInstance(empty["revision"], str)
+                other("view")
+                self.assertEqual(read()["connection"], empty)
+                send("save_key", revision=empty["revision"], key="with space")
+                self.assertEqual(receive(), dict(type="connection", state="invalid", connection=empty))
+                send("save_key", revision=empty["revision"], key=key)
+                saved = receive()
+                self.assertEqual((saved["type"], saved["state"], saved["connection"]["state"]), ("connection", "saved", "saved"))
+                self.assertNotIn(key, json.dumps(saved))
+                self.assertNotEqual(saved["connection"]["revision"], empty["revision"])
+                other("delete_key", revision=empty["revision"])
+                self.assertEqual(read(), dict(type="connection", state="changed", connection=saved["connection"]))
+            blob, = state.parent.iterdir()
+            self.assertNotIn(key.encode(), blob.read_bytes())
+            with panel.Panel(None, catalog_mode="live") as reopened, channel(reopened) as (send, receive):
+                send("view")
+                connection = live.CatalogConnection()
+                self.assertEqual(receive()["connection"], connection.status())
+                revision = saved["connection"]["revision"]
+                self.assertEqual(connection.credential(revision), key)
+                send("delete_key", revision=revision)
+                deleted = receive()
+                self.assertEqual((deleted["state"], deleted["connection"]["state"]), ("deleted", "empty"))
+                self.assertNotEqual(deleted["connection"]["revision"], empty["revision"])
+                with self.assertRaises(Fault):
+                    connection.credential(revision)
+                send("save_key", revision=empty["revision"], key=key)
+                self.assertEqual(receive(), dict(type="connection", state="changed", connection=deleted["connection"]))
             transport.assert_not_called()
+
+    def test_corrupt_or_unavailable_storage_is_not_an_empty_connection(self):
+        with self.isolated_state() as state, patch("xfield_mcp.transport.HTTPTransport") as transport:
+            blob = state.with_name(state.name + ".catalog.dpapi")
+            with panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive):
+                send("view")
+                absent = receive()["connection"]
+                blob.mkdir()  # Present but not a readable regular file.
+                send("view")
+                inaccessible = receive()["connection"]
+                self.assertEqual(inaccessible["state"], "unavailable")
+                send("save_key", revision=inaccessible["revision"], key="fixture")
+                self.assertEqual(receive(), dict(type="connection", state="error", connection=inaccessible))
+                blob.rmdir()
+                blob.write_bytes(b"not a DPAPI container")
+                send("view")
+                broken = receive()["connection"]
+                self.assertEqual(broken["state"], "broken")
+                send("catalog", revision=broken["revision"])
+                self.assertEqual(receive()["state"], "pending")
+                self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="error", catalogs=[]))
+                send("delete_key", revision=broken["revision"])
+                deleted = receive()
+                self.assertEqual(deleted["state"], "deleted")
+                self.assertEqual(deleted["connection"]["state"], "empty")
+                self.assertNotEqual(deleted["connection"], absent)
+            transport.assert_not_called()
+
+    def test_failed_replace_keeps_the_prior_credential_and_revision(self):
+        with self.isolated_state() as state, patch("xfield_mcp.transport.HTTPTransport") as transport:
+            with panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive):
+                connection = live.CatalogConnection()
+                old = "npgg950FSBAGW5Zx"
+                send("save_key", revision=connection.status()["revision"], key=old)
+                saved = receive()["connection"]
+                with patch.object(live, "_rename_catalog", side_effect=PermissionError):
+                    send("save_key", revision=saved["revision"], key="n3g05fFGVjznAq32")
+                    self.assertEqual(receive(), dict(type="connection", state="error", connection=saved))
+                self.assertTrue(connection.credential(saved["revision"]) == old)
+                self.assertEqual([p.name for p in state.parent.iterdir()], [state.name + ".catalog.dpapi"])
+            transport.assert_not_called()
+
+    def test_writer_cannot_commit_from_a_second_process_while_revision_is_held(self):
+        code = """
+import sys
+from pathlib import Path
+from xfield_mcp import live
+live.state_path = lambda: Path(sys.argv[1])
+result, _ = live.CatalogConnection().save_key(sys.argv[2], 'synthetic-second-process')
+print(result)
+"""
+        with self.isolated_state() as state:
+            connection = live.CatalogConnection()
+            original = connection.status()
+            with connection.guard_delivery(original["revision"]) as current:
+                self.assertTrue(current)
+                result = subprocess.run([sys.executable, "-B", "-c", code, str(state), original["revision"]],
+                                        capture_output=True, text=True, timeout=10, check=True)
+                self.assertEqual(result.stdout.strip(), "busy")
+                self.assertEqual(connection.status(), original)
+            for expected in ("saved", "changed"):
+                result = subprocess.run([sys.executable, "-B", "-c", code, str(state), original["revision"]],
+                                        capture_output=True, text=True, timeout=10, check=True)
+                self.assertEqual(result.stdout.strip(), expected)
+            self.assertEqual(connection.status()["state"], "saved")
+
+    def test_full_length_escaped_key_uses_only_the_save_frame_exception(self):
+        with (self.isolated_state(), patch("xfield_mcp.transport.HTTPTransport") as transport,
+              panel.Panel(None, catalog_mode="live") as instance):
+            with channel(instance, raw_socket=True) as (send, receive, sock):
+                connection = live.CatalogConnection()
+                revision = connection.status()["revision"]
+                key = '"\\' * 2048
+                send("save_key", revision=revision, key=key)
+                saved = receive()
+                self.assertEqual(saved["state"], "saved")
+                self.assertTrue(connection.credential(saved["connection"]["revision"]) == key)
+                escaped = (r"\u0022\u005c" * 2048).encode()
+                escaped_revision = "".join(f"\\u{ord(char):04x}" for char in saved["connection"]["revision"]).encode()
+                raw = b'{"type":"save_key","revision":"' + escaped_revision + b'","key":"' + escaped + b'"}'
+                sock.sendall(b"\x81\xfe" + struct.pack("!H", len(raw)) + bytes(4) + raw)
+                self.assertEqual(receive()["state"], "saved")
+                send("catalog", revision="x" * 8192)
+                with sock.makefile("rb") as wire:
+                    self.assertEqual(wire.read(4), b"\x88\x02\x03\xea")
+            transport.assert_not_called()
+
+    def test_catalog_rejects_a_reflected_credential_as_a_model_id(self):
+        key = "pf2-A7zn-KLt9445mx"
+        for marker in (key, key[4:13]):
+            with self.subTest(full=marker == key), self.isolated_state():
+                synthetic = server.simulation.SyntheticTransport(None)
+                synthetic.maps[marker] = synthetic.maps[QWEN]
+                with (patch("xfield_mcp.transport.HTTPTransport", return_value=synthetic),
+                      panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive)):
+                    send("view")
+                    revision = receive()["connection"]["revision"]
+                    send("save_key", revision=revision, key=key)
+                    revision = receive()["connection"]["revision"]
+                    send("catalog", revision=revision)
+                    self.assertEqual(receive()["state"], "pending")
+                    self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="error", catalogs=[]))
+
+    def test_unverified_prices_show_bounded_tariff_details_without_private_data(self):
+        from xfield_mcp.catalog import CatalogNumber
+
+        schema = dict(type="object", properties={"prompt": {"type": "string"}})
+        rates = {"720p_portrait": CatalogNumber("0.08100000000000001"), "720p_square": "0.08"}
+        rows = [dict(id="unknown", input_schema=schema,
+                     pricing={"starting_at": "0.09", "price_per_second": rates, "account_id": 987654,
+                              "private": "do not display", "https://private.invalid": 123456,
+                              "token": "812345", "prompt": {"720p": "781234"}, "credits": 954321,
+                              "description": "sensitive", "unit": "private"}),
+                dict(id="conflict", input_schema=schema, pricing=dict(currency="USD", unit="request", amount=1),
+                     tariff=dict(currency="USD", unit="request", amount=2)),
+                dict(id="portrait", input_schema=schema, pricing=dict(currency="USD", unit="second", rates=rates))]
+        with (panel.Panel(None, catalog_mode="simulate") as instance, channel(instance) as (send, receive),
+              patch.object(server.simulation.SyntheticTransport, "request", return_value=Reply(200, {"data": rows}))):
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            result = catalog_result(send, receive)
+        models = {row["id"]: row for row in result["catalogs"][0]["models"]}
+        self.assertNotIn("price", models["unknown"])
+        shape, = models["unknown"]["price_shape"]
+        self.assertEqual(shape["fields"]["price_per_second"], "object")
+        self.assertEqual(shape["numbers"]["price_per_second.720p_portrait"], "0.08100000000000001")
+        self.assertEqual(shape["numbers"]["starting_at"], "0.09")
+        self.assertEqual(set(shape["numbers"]), {"starting_at", "price_per_second.720p_portrait", "price_per_second.720p_square"})
+        self.assertNotIn("price", models["conflict"])
+        self.assertEqual(models["conflict"]["price_reason"], "conflict")
+        self.assertEqual(models["portrait"]["price"]["rates"]["720p_square"], "0.08")
+        for word in ("private", "sensitive", "account_id", "987654", "123456", "do not display"):
+            self.assertNotIn(word, str(result))
 
     def test_first_check_without_profile_or_stdio(self):
         def exercise(instance, stop, run):
@@ -114,7 +493,8 @@ class CatalogOnly(unittest.TestCase):
                 send("view")
                 self.assertEqual(receive(), dict(type="view", mode="simulate", catalog_only=True))
                 for verb, fields in [("save_policy", {"values": {}, "action": ""}), ("submit", {}),
-                                     ("review", {"plan_id": "x"}), ("catalog", {"path": "/queue"})]:
+                                     ("review", {"plan_id": "x"}), ("catalog", {"path": "/queue"}),
+                                     ("save_key", {"revision": "x", "key": "fixture"}), ("delete_key", {"revision": "x"})]:
                     send(verb, **fields)
                     self.assertEqual(receive()["state"], "INVALID_PANEL_REQUEST")
                 send("catalog")
@@ -122,11 +502,25 @@ class CatalogOnly(unittest.TestCase):
                 reply = catalog_result(send, receive)
                 self.assertEqual(reply["state"], "ready")
                 self.assertEqual([(c["kind"], c["state"]) for c in reply["catalogs"]], [("image", "ok"), ("video", "ok")])
-                self.assertTrue(any(row["id"] == QWEN and row["schema"] and row["state"] == "unmapped"
-                                    for row in reply["catalogs"][0]["models"]))
+                self.assertEqual([len(group["models"]) for group in reply["catalogs"]], [4, 6])
+                models = {row["id"]: row for group in reply["catalogs"] for row in group["models"]}
+                self.assertTrue(all(row["schema"] and row.get("price") for row in models.values()))
+                self.assertEqual(models["qwen-image-edit-2511-nsfw"]["state"], "unmapped")
+                self.assertIn("seedream-5.5-edit", models)
+                self.assertEqual(models["seedream-5.5-edit"]["schema"]["properties"]["image_urls"]["maxItems"], 9)
+                wan = models["wan-3.0-prime-uncensored"]
+                self.assertEqual((wan["price"]["currency"], wan["price"]["unit"]), ("USD", "second"))
+                self.assertEqual(set(wan["price"]["rates"]), {size + suffix for size in ("480p", "720p", "1080p")
+                                                            for suffix in ("", "_square", "_portrait")})
+                self.assertEqual(wan["price"]["rates"]["720p"], "0.081")
+                self.assertTrue(all(row["state"] in ("unmapped", "simulation_only") for row in models.values()))
+                self.assertIn("loras", models["pinkcherry-1.8"]["excluded"])
+                self.assertEqual(models["minimax-h3-character-swap"]["state"], "simulation_only")
+                self.assertIn("video_url", models["minimax-h3-character-swap"]["schema"]["required"])
 
         with (patch.object(sys, "argv", ["run.py", "--manual", "--catalog"]),
               patch.object(tray, "run_tray", side_effect=exercise) as menu,
+              patch.object(live, "state_path", side_effect=AssertionError),
               patch.object(server.simulation, "initialize", side_effect=AssertionError),
               patch.object(server, "run_stdio", side_effect=AssertionError)):
             self.assertEqual(server.main(), 0)
@@ -139,40 +533,151 @@ class CatalogOnly(unittest.TestCase):
             with self.subTest(args=args), patch.object(sys, "argv", ["run.py", *args]), redirect_stderr(StringIO()):
                 self.assertEqual(server.main(), 2)
 
-    def test_native_prompt_cancellation_and_reflected_credential(self):
-        # Exercise the prompt handoff with a synthetic transport, no CLI live session or profile.
-        transport = server.simulation.SyntheticTransport(None)
-        marker = "fixture-echo-id"
-        with (patch("xfield_mcp.transport.HTTPTransport", return_value=transport) as factory,
-              panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive)):
-            send("catalog", key=marker)
-            self.assertEqual(receive()["state"], "INVALID_PANEL_REQUEST")
-            for value, expected in ((None, "cancelled"), ("invalid key", "error")):
-                send("catalog")
-                self.assertEqual(receive()["state"], "pending")
-                prompt, _ = instance.key_requests.get(timeout=2)
-                prompt.set_result(value)
-                self.assertEqual(catalog_result(send, receive)["state"], expected)
-            factory.assert_not_called()
-            transport.maps[marker] = transport.maps[QWEN]
-            send("catalog")
-            self.assertEqual(receive()["state"], "pending")
-            prompt, _ = instance.key_requests.get(timeout=2)
-            prompt.set_result(marker)
-            self.assertEqual(catalog_result(send, receive), dict(type="catalog", state="error", catalogs=[]))
-            send("catalog")
-            self.assertEqual(receive()["state"], "pending")
-            prompt, _ = instance.key_requests.get(timeout=2)
-            prompt.set_result("different-fixture")
-            self.assertEqual(catalog_result(send, receive)["state"], "ready")
+    def test_catalog_checks_revision_before_network_between_gets_and_before_delivery(self):
+        for change, count in (("before", 0), ("before-write", 0), ("between", 1), ("delivery", 2), ("none", 2)):
+            with self.subTest(change=change), self.isolated_state():
+                sent = []
+                entered, release = Event(), Event()
+                synthetic = server.simulation.SyntheticTransport(None)
+                key = "HnND3kFeUzz9AVbm"
+
+                def factory(credential, *, catalog_only, catalog_credential_guard):
+                    self.assertTrue(catalog_only)
+
+                    def request(req, **kwargs):
+                        self.assertTrue(credential() == key)
+                        if change == "before-write":
+                            entered.set()
+                            self.assertTrue(release.wait(5))
+                        with catalog_credential_guard() as current:
+                            self.assertTrue(current == key)
+                            sent.append((req.method, req.path))
+                        if change == "between" and len(sent) == 1:
+                            entered.set()
+                            self.assertTrue(release.wait(5))
+                        return synthetic.request(req, **kwargs)
+
+                    return SimpleNamespace(request=request)
+
+                with (patch("xfield_mcp.transport.HTTPTransport", factory),
+                      panel.Panel(None, catalog_mode="live") as instance, channel(instance) as (send, receive),
+                      panel.Panel(None, catalog_mode="live") as other, channel(other) as (write, read)):
+                    send("view")
+                    view = receive()
+                    self.assertIn("connection", view)
+                    empty = view["connection"]["revision"]
+                    send("save_key", revision=empty, key=key)
+                    revision = receive()["connection"]["revision"]
+
+                    def rotate():
+                        # Even re-saving the same key must invalidate prior checks.
+                        write("save_key", revision=revision, key=key)
+                        self.assertEqual(read()["state"], "saved")
+
+                    for fields in ({}, {"revision": revision, "key": key}):
+                        send("catalog", **fields)
+                        self.assertEqual(receive()["state"], "INVALID_PANEL_REQUEST")
+                    if change == "before":
+                        rotate()
+                    send("catalog", revision=revision)
+                    immediate = receive()
+                    if change != "before":
+                        self.assertEqual(immediate["state"], "pending")
+                    try:
+                        if change in ("before-write", "between"):
+                            self.assertTrue(entered.wait(3))
+                            rotate()
+                        elif change == "delivery":
+                            instance.catalog_worker.submit(lambda: None).result(timeout=3)
+                            rotate()
+                    finally:
+                        release.set()
+                    result = catalog_result(send, receive) if immediate["state"] == "pending" else immediate
+                    if change == "none":
+                        self.assertEqual(result["state"], "ready")
+                    else:
+                        self.assertEqual(result, dict(type="catalog", state="changed", catalogs=[]))
+                    self.assertEqual(sent, [("GET", f"/models?kind={kind}") for kind in ("image", "video")[:count]])
 
 
 class SessionAccess(Rig, unittest.TestCase):
+    def test_http_reply_is_not_a_catalog_success_or_a_connection_failure(self):
+        profile = SimpleNamespace(maps={}, allowed=set(), hosts=frozenset())
+        connection = SimpleNamespace(check_ready=lambda: (profile, "A"), credential=lambda: "fixture-only")
+        for response in (Reply(200, {"data": {}}), Reply(429, None)):
+            client = SimpleNamespace(request=lambda *args, **kwargs: response, api_responded=True)
+            with (self.subTest(status=response.status), patch.object(self.app.adapter, "connection", connection),
+                  patch("xfield_mcp.transport.HTTPTransport", return_value=client), panel.Panel(self.app) as instance,
+                  channel(instance) as (send, receive)):
+                send("catalog")
+                self.assertEqual(receive()["state"], "pending")
+                result = catalog_result(send, receive)
+                self.assertEqual([c["state"] for c in result["catalogs"]], ["error", "error"])
+                self.assertIs(result.get("api_responded"), True)
+
+    def test_only_profile_hosts_are_probed_and_results_are_private(self):
+        profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps),
+                                  hosts=frozenset({"a.invalid", "b.invalid"}))
+        connection = SimpleNamespace(check_ready=lambda: (profile, "A"), credential=lambda: "fixture-only")
+        probes = []
+
+        def probe(host, *, timeout, cancelled):
+            probes.append(host)
+            if host == "b.invalid":
+                raise TimeoutError("private route")
+
+        transport = SimpleNamespace(request=self.transport.request, probe_delivery=probe)
+        with (patch.object(self.app.adapter, "connection", connection),
+              patch("xfield_mcp.transport.HTTPTransport", return_value=transport), panel.Panel(self.app) as instance,
+              channel(instance) as (send, receive), channel(instance) as (other, read)):
+            send("catalog", host="c.invalid")
+            self.assertNotEqual(receive().get("state"), "pending")
+            self.assertFalse(probes)
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            result = catalog_result(send, receive)
+            self.assertEqual(result["state"], "ready")
+            self.assertEqual(probes, ["a.invalid", "b.invalid"])
+            self.assertEqual(result["delivery"], ["ok", "network"])
+            for private in (".invalid", "private route", "fixture-only"):
+                self.assertNotIn(private, str(result))
+            other("catalog_status")
+            self.assertNotIn("delivery", read())
+
+    def test_profile_interruption_never_reports_partial_probe_as_complete(self):
+        profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps),
+                                  hosts=frozenset({"a.invalid", "b.invalid"}))
+        probes = []
+        interrupted = Event()
+
+        def ready():
+            if interrupted.is_set():
+                interrupted.clear()
+                raise Fault("SESSION_ENDED")
+            return profile, "A"
+
+        def probe(host, *, timeout, cancelled):
+            probes.append(host)
+            interrupted.set()
+
+        connection = SimpleNamespace(check_ready=ready, credential=lambda: "fixture-only")
+        transport = SimpleNamespace(request=self.transport.request, probe_delivery=probe)
+        with (patch.object(self.app.adapter, "connection", connection),
+              patch("xfield_mcp.transport.HTTPTransport", return_value=transport), panel.Panel(self.app) as instance,
+              channel(instance) as (send, receive)):
+            send("catalog")
+            self.assertEqual(receive()["state"], "pending")
+            result = catalog_result(send, receive)
+            self.assertEqual(probes, ["a.invalid"])
+            self.assertEqual(result["state"], "changed")
+            self.assertFalse(result["catalogs"])
+            self.assertNotIn("delivery", result)
+
     def test_profile_change_invalidates_pending_catalog_even_after_rotation_back(self):
         for change in ("key", "revision", "after-read"):
             with self.subTest(change=change):
                 sent, version = [], ["A"]
-                profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps))
+                profile = SimpleNamespace(maps=self.transport.maps, allowed=set(self.transport.maps), hosts=frozenset())
                 connection = SimpleNamespace(check_ready=lambda: (profile, version[0]), credential=lambda: "fixture-only")
 
                 def factory(credential, *, catalog_only):

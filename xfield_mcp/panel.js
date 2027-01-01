@@ -22,7 +22,7 @@ const maxMoney = 999999999999;
 let draftBase, draftChanges, settingsUncertain, settingsProblem;
 let socket, pending, pendingPlan, queued, revision, policy, policyAction, available;
 let priorityRevoke, revokeSerial = 0, refreshAfterRevoke;
-let catalogTimer, deferredCatalog;
+let catalogTimer, deferredCatalog, priceTimer;
 let selected = tabState.selected, snapshot, expiryTimer, items = new Map(), listing, summaryKey, selectedDetails;
 const reviewedPlans = new Map(); // Display metadata only; decisions still require the live snapshot.
 const reads = new Set(["view", "review", "preview", "catalog", "catalog_status"]);
@@ -294,21 +294,163 @@ function privateVisible(visible, keepSettings = false) {
 
 function resetCatalogCheck() {
     clearTimeout(catalogTimer);
+    clearTimeout(priceTimer);
     deferredCatalog = undefined;
     el("catalog-check").disabled = false;
     if (el("catalog-results").contains(document.activeElement)) el("catalog-check").focus();
     el("catalog-results").replaceChildren();
+    el("catalog-status").replaceChildren();
+    delete el("catalog-status").dataset.state;
 }
 
 function clearCatalog() {
     el("catalog-dialog").close();
     el("catalog-only").hidden = true;
+    clearKeyForm();
     resetCatalogCheck();
-    el("catalog-status").replaceChildren();
-    delete el("catalog-status").dataset.state;
 }
 
-function catalogView({mode, catalog_only: only = false}) {
+let catalogConnection, lastKeyRevision, keyMode, keyUncertain = tabState.keyInFlight === true;
+const keyWriting = () => pending === "save_key" || pending === "delete_key";
+
+function revealKey(visible) {
+    el("key-input").type = visible ? "text" : "password";
+    el("key-toggle").ariaLabel = visible ? "Скрыть ключ" : "Показать ключ";
+}
+
+function clearKeyForm() {
+    if (!catalogConnection) return;
+    el("key-input").value = "";
+    revealKey(false);
+    el("key-form").remove();
+    catalogConnection = lastKeyRevision = keyMode = undefined;
+}
+
+function keyStatus(message, error = false) {
+    el("key-status").textContent = message;
+    el("key-status").dataset.error = error;
+}
+
+function showKey(mode, message = "", error = false) {
+    const {state} = catalogConnection;
+    if (state === "saved" || state === "empty") lastKeyRevision = catalogConnection.revision;
+    keyMode = mode || (state === "empty" ? "edit" : "summary");
+    const edit = keyMode === "edit", confirm = keyMode === "confirm";
+    if (keyUncertain && !keyWriting()) {
+        if (state === "saved" && keyMode === "summary") {
+            const warning = "Подтверждение потеряно. Неизвестно, какой ключ сохранён. Перед проверкой замените ключ или удалите его.";
+            message = message ? `${message} ${warning}` : warning;
+            error = true;
+        } else if (state === "empty" && !message) {
+            message = "Введите ключ заново.";
+        }
+    }
+    const input = el("key-input");
+    input.value = "";
+    input.removeAttribute("aria-invalid");
+    revealKey(false);
+    input.disabled = !edit || keyWriting();
+    el("key-label").hidden = el("key-field").hidden = el("key-save").hidden = !edit;
+    el("key-label").textContent = state === "empty" ? "Ключ API XField" : "Новый ключ API XField";
+    el("key-state").hidden = edit;
+    const saved = error ? "На этом ПК уже есть ключ XField" : "Ключ XField сохранён";
+    el("key-state").textContent = edit ? "" : confirm ? "Удалить ключ XField с этого компьютера?" :
+        state === "saved" ? saved : state === "broken" ? "Не удалось прочитать ключ XField" : "Хранилище ключей недоступно";
+    el("key-help").textContent = edit ? "Ключ сохранится на этом компьютере для текущего пользователя Windows. Каталоги запрашиваются отдельно." :
+        confirm ? "Для следующей проверки придётся снова ввести ключ. Удаление с компьютера не отзывает ключ в XField." :
+        state === "saved" ? "Локальная копия доступна текущему пользователю Windows." :
+        state === "broken" ? "Замените ключ или удалите его с этого компьютера." : "Проверьте доступ к локальному хранилищу Windows.";
+    el("key-replace").hidden = el("key-delete").hidden = edit || confirm || state === "unavailable";
+    el("key-confirm").hidden = !confirm;
+    el("key-cancel").hidden = !confirm && (!edit || state === "empty");
+    for (const button of el("key-form").querySelectorAll("button")) button.disabled = keyWriting();
+    el("catalog-check").disabled = state !== "saved" || keyUncertain || edit || confirm;
+    keyStatus(message, error);
+}
+
+function writeKey(type) {
+    const save = type === "save_key";
+    if (!catalogConnection || keyMode !== (save ? "edit" : "confirm") || keyWriting()) return;
+    const input = el("key-input");
+    if (save && !/^[!-~]{1,4096}$/.test(input.value)) {
+        input.setAttribute("aria-invalid", "true");
+        keyStatus(input.value.length > 4096 ? "Ключ длиннее 4096 символов. Проверьте вставленное значение." :
+            "Введите ключ без пробелов, используя латинские буквы, цифры и знаки ASCII.", true);
+        input.focus();
+        return;
+    }
+    // Never put credentials through send(): it may queue a click behind a read.
+    if (pending || queued || priorityRevoke || !authorized || socket?.readyState !== WebSocket.OPEN) {
+        keyStatus("Дождитесь обновления и повторите действие.", true);
+        return;
+    }
+    // Persist only a boolean before sending. Reloading cannot tell which key won.
+    tabState.keyInFlight = true;
+    if (!saveTab()) {
+        if (!keyUncertain) delete tabState.keyInFlight;
+        showKey(keyMode, "Хранилище вкладки недоступно. Изменение не отправлено.", true);
+        el("key-status").focus();
+        return;
+    }
+    const {revision} = catalogConnection;
+    pending = type;
+    try {
+        socket.send(JSON.stringify(save ? {type, revision, key:input.value} : {type, revision}));
+    } catch {
+        socket.close();
+    }
+    showKey(keyMode, save ? "Сохраняем ключ…" : "Удаляем ключ…");
+    el("key-status").focus();
+}
+
+function mountKeyForm() {
+    el("catalog-mode").before(el("key-template").content.cloneNode(true));
+    const input = el("key-input");
+    el("key-toggle").onclick = () => revealKey(input.type === "password");
+    input.oninput = () => { input.removeAttribute("aria-invalid"); keyStatus(""); };
+    el("key-form").onsubmit = event => { event.preventDefault(); writeKey("save_key"); };
+    el("key-confirm").onclick = () => writeKey("delete_key");
+    el("key-replace").onclick = () => { resetCatalogCheck(); showKey("edit"); input.focus(); };
+    el("key-delete").onclick = () => { resetCatalogCheck(); showKey("confirm"); el("key-cancel").focus(); };
+    el("key-cancel").onclick = () => {
+        const focus = keyMode === "confirm" ? "key-delete" : "key-replace";
+        showKey();
+        (keyMode === "edit" ? input : el(focus)).focus();
+    };
+    el("key-form").onkeydown = event => {
+        if (event.key === "Escape" && !event.isComposing && keyMode !== "summary") {
+            event.preventDefault();
+            el("key-cancel").click();
+        }
+    };
+}
+
+function keyReply(data) {
+    if (data.type !== "connection" || !data.connection) {
+        keyUncertain = true;
+        clearCatalog();
+        send({type:"view"});
+        return;
+    }
+    const messages = {saved:"", deleted:"Ключ удалён с компьютера.", invalid:"Проверьте ключ и введите его заново.",
+        changed:"Состояние ключа изменилось. Ваше действие не выполнено.", busy:"Хранилище занято. Повторите позже."};
+    const invalid = data.state === "invalid" && data.connection.revision === catalogConnection.revision;
+    const success = data.state === "saved" || data.state === "deleted";
+    // A failed retry settles only that retry, not the earlier unacknowledged write.
+    if (success) keyUncertain = false;
+    else if (data.state === "error" && data.connection.revision !== catalogConnection.revision) keyUncertain = true;
+    if (!keyUncertain) {
+        delete tabState.keyInFlight;
+        saveTab();
+    }
+    catalogConnection = data.connection;
+    showKey(invalid ? "edit" : undefined, messages[data.state] ?? "Не удалось подтвердить изменение ключа. Проверьте состояние хранилища.", !success);
+    if (invalid) el("key-input").setAttribute("aria-invalid", "true");
+    // A held Enter must not start a provider request after saving.
+    (keyMode === "edit" ? el("key-input") : data.state === "saved" ? el("key-state") : el("key-status")).focus();
+}
+
+function catalogView({mode, catalog_only: only = false, connection}) {
     const parent = el(only ? "catalog-only" : "catalog-dialog");
     if (el("catalog").parentElement !== parent) {
         clearCatalog();
@@ -316,29 +458,170 @@ function catalogView({mode, catalog_only: only = false}) {
     }
     el("catalog-only").hidden = !only;
     el("catalog-close").hidden = el("notice").hidden = only;
-    const hint = mode === "simulate" ? "Имитация. Используются тестовые данные без обращения к XField." : only ?
-        "Подключение к XField. После нажатия кнопки введите ключ только в системном окне." :
-        "Запрос в XField с рабочим профилем.";
+    const managed = only && mode !== "simulate" && connection;
+    if (managed && (connection.revision !== catalogConnection?.revision || connection.state !== catalogConnection?.state)) {
+        if (!catalogConnection) mountKeyForm();
+        const changed = (connection.state === "saved" || connection.state === "empty") &&
+            lastKeyRevision !== undefined && connection.revision !== lastKeyRevision;
+        resetCatalogCheck();
+        catalogConnection = connection;
+        showKey(undefined, changed && !keyUncertain ? "Ключ изменился. Сверьте его состояние." : "", changed);
+    } else if (!managed && catalogConnection) {
+        clearKeyForm();
+        resetCatalogCheck();
+    }
+    const hint = managed ? "" : mode === "simulate" ? "Имитация. Используются тестовые данные без обращения к XField." :
+        only ? "Запрос каталогов XField." : "Проверим каталоги и защищённое соединение с серверами скачивания из профиля.";
+    el("catalog").dataset.mode = mode;
     if (el("catalog-mode").textContent !== hint) el("catalog-mode").textContent = hint;
 }
 
+function expirePrices() {
+    clearTimeout(priceTimer);
+    let next = Infinity;
+    for (const details of el("catalog-results").querySelectorAll("[data-price-until]")) {
+        const remaining = Number(details.dataset.priceUntil) * 1000 - Date.now();
+        if (remaining > 0) {
+            next = Math.min(next, remaining);
+            continue;
+        }
+        delete details.dataset.priceUntil;
+        const box = details.querySelector(".catalog-calc, .catalog-rates");
+        if (box?.contains(document.activeElement)) details.querySelector("summary").focus();
+        box?.remove();
+        details.querySelector(".catalog-price").textContent = "Срок тарифа истёк. Проверьте каталоги снова";
+    }
+    if (Number.isFinite(next)) priceTimer = setTimeout(expirePrices, Math.min(next, 2147483647));
+}
+
+function catalogTariff(details, {price, schema, price_present, price_expired, price_until, price_reason, rates_only}) {
+    if (price_expired) return "Срок тарифа истёк";
+    if (price_reason === "conflict") return "Ставки в каталоге расходятся";
+    if (!price) return price_present ? "Тариф не подтверждён" : "Цена неизвестна";
+    if (price_until) details.dataset.priceUntil = price_until;
+    const {rates, currency, unit} = price;
+    const timed = unit === "second";
+    const label = rate => {
+        const [whole, fraction = ""] = rate.split(".");
+        return `${whole},${fraction.padEnd(2, "0")}\u00a0${currency} за ${timed ? "секунду" : "запрос"}`;
+    };
+    if (rates_only && (timed || !Object.hasOwn(rates, ""))) {
+        const list = node("details", "catalog-structure catalog-rates", node("summary", "", "Ставки из каталога"),
+            node("p", "quiet", "Ограничения модели не позволяют рассчитать итог по этим параметрам."));
+        for (const [key, rate] of Object.entries(rates)) list.append(node("p", "", (key ? `${key}: ` : "") + label(rate)));
+        details.append(list);
+        return "Только ставки";
+    }
+    const resolution = schema?.properties?.resolution;
+    const sizes = Object.hasOwn(rates, "") ? [""] : resolution?.enum ?? [];
+    if (!sizes.some(key => Object.hasOwn(rates, key))) return "Нет ставки для доступных разрешений";
+    const size = node("select");
+    const box = node("div", "catalog-calc");
+    if (sizes[0]) {
+        for (const key of sizes) {
+            const missing = !Object.hasOwn(rates, key);
+            const option = new Option(missing ? `${key} · нет ставки` : key, key);
+            option.disabled = missing;
+            size.append(option);
+        }
+        size.value = resolution.default ?? sizes.find(key => Object.hasOwn(rates, key));
+        box.append(node("label", "", "Разрешение", size));
+    }
+    const duration = schema?.properties?.duration;
+    const seconds = node("input");
+    const time = node("span");
+    if (timed && ["integer", "number"].includes(duration?.type) && Number.isSafeInteger(duration.minimum) &&
+        Number.isSafeInteger(duration.maximum) && duration.minimum > 0 && duration.maximum >= duration.minimum &&
+        duration.maximum <= 3600) {
+        seconds.type = "range";
+        seconds.min = duration.minimum;
+        seconds.max = duration.maximum;
+        seconds.value = duration.default ?? 5;
+        box.append(node("label", "", time, seconds));
+    }
+    const result = node("output");
+    const update = () => {
+        if (price_until && Date.now() >= price_until * 1000) return expirePrices();
+        const count = seconds.value || "1";
+        time.textContent = `Длительность: ${count} с`;
+        seconds.setAttribute("aria-valuetext", `${count} с`);
+        const rate = rates[size.value];
+        if (rate == null) {
+            result.value = "Выберите разрешение со ставкой";
+            return `Нет ставки для ${size.value}`;
+        }
+        if (timed && !seconds.value) {
+            result.value = label(rate);
+            return;
+        }
+        // Preserve every decimal place until rounding the total up to cents, as in Adapter._price.
+        const [whole, fraction = ""] = rate.split(".");
+        const scale = 10n ** BigInt(fraction.length);
+        const cents = (BigInt(whole + fraction) * BigInt(count) * 100n + scale - 1n) / scale;
+        const total = `${cents / 100n},${String(cents % 100n).padStart(2, "0")}\u00a0${currency}`;
+        result.value = `${decimal(rate)} × ${count} ${timed ? "с " : ""}→ ${total}`;
+        return [total, size.value, timed ? `${count} с` : ""].filter(Boolean).join(" · ");
+    };
+    if (box.childElementCount) {
+        seconds.oninput = size.onchange = () => {
+            const summary = update();
+            if (summary) details.querySelector(".catalog-price").textContent = summary;
+        };
+        box.append(result);
+        details.append(box);
+        return update() ?? "Тариф по разрешению";
+    }
+    return label(rates[""]);
+}
+
 function catalogGroup(kind, title, catalogs) {
-    const {state, models} = catalogs.find(entry => entry.kind === kind) ?? {state:"error", models:[]};
-    const labels = {ok:`Прочитан · моделей: ${models.length}`, empty:"Каталог пуст", denied:"Доступ запрещён", error:"Ошибка чтения"};
-    const comparison = {match:"Схема совпадает", unmapped:"Нет локальной карты", disabled:"Модель отключена",
-        mismatch:"Схема отличается", invalid:"Некорректные данные"};
+    const {state, models, reason} = catalogs.find(entry => entry.kind === kind) ?? {state:"error", models:[]};
+    const errors = {dns:"DNS не нашёл адрес XField.", tls:"Не удалось установить защищённое соединение (TLS).",
+        route:"Не удалось подтвердить сетевой адрес.",
+        network:"Не удалось получить ответ по сети.", server:"Ошибка сервера XField. Повторите позже.",
+        invalid:"Формат ответа XField не соответствует каталогу."};
+    const labels = {ok:`Прочитан · моделей: ${models.length}`, empty:"Каталог пуст", denied:"Доступ запрещён",
+        error:Object.hasOwn(errors, reason) ? errors[reason] : "Ошибка чтения"};
+    const comparison = {match:"Схема совпадает", unmapped:el("catalog-only").hidden ? "Нет в профиле" : "",
+        disabled:"Модель отключена", simulation_only:"Только имитация",
+        mismatch:"Схема отличается от профиля", invalid:"Нужна сверка схемы"};
+    const reasons = {schema_unsafe:"Схема требует запрещённое поле или допускает небезопасную передачу данных.",
+        schema_unsupported:"Manual не смог проверить ограничения схемы. Отправка заблокирована.",
+        schema_missing:"В каталоге нет описания входных данных.",
+        schema_conflict:"Схемы input_schema и xfield.input_schema различаются.",
+        schema_mismatch:"Перед отправкой сверьте параметры модели с локальным профилем.",
+        simulation_only:"Передача MP4 провайдеру пока не поддерживается."};
     const section = node("section", "catalog-group", node("h3", "", title), node("p", "catalog-state", labels[state]));
     section.dataset.kind = kind;
     section.dataset.state = state;
     for (const model of models) {
-        const price = model.price_present === true ? "Данные о цене есть, тариф не подтверждён" : "Цена неизвестна";
-        const summary = node("summary", "", node("strong", "", model.id),
-            node("span", "quiet", `${comparison[model.state]} · ${price}`));
+        const summary = node("summary", "", node("strong", "", model.id));
         const details = node("details", "request catalog-model", summary);
+        const price = catalogTariff(details, model);
+        const status = comparison[model.state];
+        summary.append(node("span", "quiet", node("span", "catalog-price", price), status ? ` · ${status}` : ""));
         details.dataset.state = model.state;
-        if (model.schema) details.append(node("p", "", "Только структура схемы, не полный контракт."),
-            node("pre", "catalog-schema", JSON.stringify(model.schema, null, 2)));
-        else details.append(node("p", "quiet", "Структура схемы недоступна."));
+        const inputs = model.schema?.properties;
+        if (reasons[model.reason]) details.append(node("p", "quiet", reasons[model.reason]));
+        if (model.excluded?.length) {
+            const omitted = [];
+            if (model.excluded.includes("webhook_url")) omitted.push("адрес уведомлений");
+            if (model.excluded.includes("loras")) omitted.push("LoRA");
+            if (model.excluded.some(name => name === "character" || name === "characters")) omitted.push("персонажей");
+            details.append(node("p", "quiet", `MCP не передаёт ${omitted.join(", ")}.`));
+        }
+        if (inputs?.image_urls?.maxItems) details.append(node("p", "", `Исходные изображения: до ${inputs.image_urls.maxItems}`));
+        if (inputs?.image_size?.enum) details.append(node("p", "", `Варианты размера: ${inputs.image_size.enum.join(", ")}`));
+        if (inputs?.duration?.minimum && inputs.duration.maximum) details.append(node("p", "",
+            `Длительность: ${inputs.duration.minimum}–${inputs.duration.maximum} с`));
+        if (inputs?.resolution?.enum && !details.querySelector("select")) details.append(node("p", "",
+            `Разрешения: ${inputs.resolution.enum.join(", ")}`));
+        if (model.price_shape) details.append(node("details", "catalog-structure", node("summary", "", "Структура тарифа"),
+            node("p", "quiet", "Для расчёта нужны точная ставка, валюта и единица оплаты. Числа ниже не подтверждают стоимость."),
+            node("pre", "", JSON.stringify(model.price_shape, null, 2))));
+        if (model.schema) details.append(node("details", "catalog-structure", node("summary", "", "Структура входных данных"),
+            node("p", "quiet", `Источник: ${model.schema_source === "both" ? "input_schema и xfield.input_schema" : model.schema_source}`),
+            node("pre", "catalog-schema", JSON.stringify(model.schema, null, 2))));
         section.append(details);
     }
     return section;
@@ -351,28 +634,66 @@ function requestCatalog(type) {
         return;
     }
     deferredCatalog = undefined;
-    send({type});
+    send(type === "catalog" && catalogConnection ? {type, revision:catalogConnection.revision} : {type});
 }
 
-function showCatalog({state, catalogs}) {
+function showCatalog({state, catalogs, delivery = [], api_responded: apiReached}) {
     if (state === "pending") {
         catalogTimer = setTimeout(() => requestCatalog("catalog_status"), 750);
         return;
     }
-    if (state === "changed") resetCatalogCheck();
+    const recheck = state === "changed" || state === "unavailable";
+    if (recheck) resetCatalogCheck();
     const messages = {busy:"Уже идёт другая проверка. Повторите позже.", cancelled:"Проверка отменена.",
-        changed:"Профиль изменился. Проверьте каталоги заново.",
-        error:"Не удалось проверить каталоги. Попробуйте ещё раз.", ready:"Оба каталога прочитаны.",
+        changed:catalogConnection ? "Состояние ключа изменилось. Проверьте каталоги заново." : "Профиль изменился. Проверьте каталоги заново.",
+        unavailable:"Не удалось прочитать ключ. Проверьте доступ к хранилищу Windows.",
+        error:"Не удалось проверить каталоги.", ready:"Оба каталога прочитаны.",
         partial:"Прочитан только один каталог."};
     if (state === "ready") {
         const groups = [catalogGroup("image", "Изображения", catalogs), catalogGroup("video", "Видео", catalogs)];
-        el("catalog-results").replaceChildren(...groups);
         const read = groups.filter(group => ["ok", "empty"].includes(group.dataset.state)).length;
         state = ["error", "partial", "ready"][read];
+        if (catalogs.length === 2 && catalogs.every(group => group.reason === "tls")) {
+            messages.error = "Проверка TLS не прошла. Manual не отправил ключ.";
+        } else if (groups.every(group => group.dataset.state === "denied")) {
+            messages.error = "XField отклонил оба запроса. Проверьте ключ и права аккаунта.";
+        }
+        const simulated = el("catalog").dataset.mode === "simulate";
+        const api = simulated ? "Имитация: сетевых запросов нет." : apiReached ?
+            "XField ответил по защищённому соединению (TLS)." : "Нет подтверждённого ответа от API XField.";
+        const passed = delivery.filter(value => value === "ok").length;
+        const summary = delivery.length ? `Серверы скачивания · TLS: ${passed} из ${delivery.length}` :
+            "Серверы скачивания не проверены";
+        const details = node("details", "technical", node("summary", "", summary), node("p", "", api));
+        if (!delivery.length) {
+            if (!simulated) details.append(node("p", "", "Для проверки нужны домены скачивания в рабочем профиле."));
+        } else {
+            const causes = {dns:"ошибка DNS", tls:"ошибка TLS", route:"адрес не подтверждён", network:"нет соединения",
+                unchecked:"истекло время проверки", error:"не удалось проверить"};
+            delivery.forEach((reason, index) => {
+                if (reason !== "ok") details.append(node("p", "", `Сервер ${index + 1}: ${causes[reason]}.`));
+            });
+            details.append(node("p", "", "Проверили соединение без скачивания файлов и передачи ключа серверам выдачи."));
+            if (passed !== delivery.length) {
+                details.open = true;
+                if (state === "ready") {
+                    state = "partial";
+                    messages.partial = "Оба каталога прочитаны. Проверьте подключение к серверам скачивания.";
+                }
+            } else if (state === "ready") {
+                messages.ready = "Оба каталога прочитаны. Серверы скачивания доступны по TLS.";
+            }
+        }
+        el("catalog-results").replaceChildren(details, ...groups);
+        expirePrices();
     }
     const status = el("catalog-status");
     status.textContent = messages[state] ?? messages.error;
     status.dataset.state = state;
+    if (catalogConnection) {
+        el("key-replace").disabled = el("key-delete").disabled = false;
+        if (recheck) send({type:"view"});
+    }
     el("catalog-check").disabled = false;
     if (document.activeElement === status) el("catalog-check").focus({preventScroll:true});
 }
@@ -382,14 +703,22 @@ el("catalog-open").onclick = () => {
     el("catalog-title").focus();
 };
 el("catalog-close").onclick = () => el("catalog-dialog").close();
+el("catalog-check").onkeydown = event => {
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+};
 el("catalog-check").onclick = () => {
-    if (!authorized || el("catalog-check").disabled) return;
+    if (!authorized || el("catalog-check").disabled || (catalogConnection && keyUncertain)) return;
     const status = el("catalog-status");
     status.textContent = "Проверяем каталоги…";
     status.dataset.state = "pending";
     status.focus({preventScroll:true});
     el("catalog-check").disabled = true;
+    if (catalogConnection) {
+        keyStatus("");
+        el("key-replace").disabled = el("key-delete").disabled = true;
+    }
     el("catalog-results").replaceChildren();
+    clearTimeout(priceTimer);
     requestCatalog("catalog");
 };
 
@@ -698,7 +1027,7 @@ function snapshotParams(data, operation) {
         ["Разрешение", resolution ?? dimensions], ["Ориентация", orientation],
         ["Пропорции", aspect_ratio ?? dimensionsRatio(size?.width, size?.height)],
         ["Формат файла", output_format ?? format ?? (operation?.startsWith("image.") ? "Не задан" : null)],
-        ["Seed", seed ?? "авто"], ["Шаги", steps], ["Длительность", duration == null ? null : `${duration}\u00a0с`],
+        ["Seed", seed ?? "авто"], ["Шаги", data.body.num_inference_steps ?? steps], ["Длительность", duration == null ? null : `${duration}\u00a0с`],
         ["Звук", audio == null ? null : (audio ? "Вкл." : "Выкл.")]]));
     detail.id = "generation-params";
     detail.open = generationOpen;
@@ -835,7 +1164,7 @@ async function show(data) {
     section.append(yes, no);
     container.append(node("details", "request tariff", node("summary", "", "Расчёт тарифа"),
         node("p", "hint", `Ставка ${decimal(data.price.rate)} за ${data.price.unit === "second" ? "секунду" : "запрос"} × ${data.price.quantity}; ` +
-            `округление вверх до сотых. Источник тарифа: ${data.price.source}; действует до ${at(data.price.expires_at)}. ` +
+            `округление вверх до сотых. Источник тарифа: ${data.price.source}. Оценка действует до ${at(data.deadline / 1000)}. ` +
             "Списание может отличаться от оценки.")));
     const raw = fullRequest(data, data.references, "review-request");
     raw.querySelector("pre").id = "request-body";
@@ -867,6 +1196,7 @@ function reportUnsent([message, planId], reconnect) {
 }
 
 function disconnect() {
+    if (keyWriting()) keyUncertain = true;
     const uncertain = Boolean(priorityRevoke) || Object.hasOwn(writes, pending);
     const uncertainPlan = priorityRevoke ? priorityRevoke.planId : pendingPlan;
     authorized = false;
@@ -949,7 +1279,9 @@ function connect() {
         }
         const request = pending, planId = pendingPlan, version = pendingVersion;
         pending = pendingPlan = undefined;
-        if (request === "catalog" || request === "catalog_status") {
+        if (request === "save_key" || request === "delete_key") {
+            keyReply(data);
+        } else if (request === "catalog" || request === "catalog_status") {
             showCatalog(data.type === "catalog" ? data : {state:"error"});
         } else if (data.type === "view") {
             if (!refreshAfterRevoke) { // This poll began before the revoke receipt; request a fresh one below.
@@ -1348,7 +1680,12 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", event => {if (event.persisted) connect();});
 document.addEventListener("visibilitychange", () => {if (!document.hidden) connect();});
-setInterval(() => { if (el("catalog-only").hidden) send({type:"view"}); }, 1200);
+setInterval(() => {
+    // Keep an editor or deletion confirmation on the revision the owner saw.
+    const idle = keyMode === "summary" || (catalogConnection?.state === "empty" &&
+        !el("key-input").value && !el("key-form").contains(document.activeElement));
+    if (el("catalog-only").hidden || (idle && el("catalog-status").dataset.state !== "pending")) send({type:"view"});
+}, 1200);
 if (tabState.inFlight) lostReply(tabState.inFlight.planId);
 else if (tabState.notice) el("notice").textContent = tabState.notice;
 connect();

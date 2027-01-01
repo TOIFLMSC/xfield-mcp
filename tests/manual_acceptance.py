@@ -234,6 +234,133 @@ def reread_queue(tab):
     until(lambda: tab.eval("!pending && !el('read-status').textContent"))
 
 
+def connection_scenario(port, root, screens):
+    from unittest.mock import patch
+    import win32file
+    from xfield_mcp.panel import Panel
+
+    marker = "synthetic-catalog-example"
+    transport = simulation.SyntheticTransport(None)
+    transport.api_responded = True
+    with (patch("xfield_mcp.live.state_path", return_value=root / "isolated"),
+          patch("xfield_mcp.transport.HTTPTransport", return_value=transport) as provider):
+        with Panel(None, catalog_mode="live") as instance, closing(ChromeTab(port, instance.open_url())) as tab:
+            until(lambda: tab.eval("document.querySelector('#catalog-check')?.checkVisibility() && !location.hash"))
+            assert tab.eval("el('key-input')?.type === 'password' && el('catalog-check').disabled"), "Missing key entry"
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            tab.pointer_click("key-input")
+            tab.call("Input.insertText", text=marker)
+            tab.screenshot(screens, "key-entry")
+            tab.pointer_click("key-toggle")
+            assert tab.eval("el('key-input').type === 'text'")
+            tab.pointer_click("key-toggle")
+            tab.eval("el('key-save').focus()")
+            tab.key("Enter")
+            until(lambda: tab.eval("el('key-replace')?.checkVisibility() && !el('catalog-check').disabled"))
+            assert tab.eval(f"!(location.href + document.documentElement.outerHTML + JSON.stringify(sessionStorage) + "
+                            f"JSON.stringify(localStorage) + document.cookie).includes('{marker}') && !el('key-input')?.value")
+            tab.screenshot(screens, "key-saved")
+            # A sharing violation during a poll is not a second writer.
+            with closing(win32file.CreateFile(str(root / "isolated.catalog.dpapi"), win32file.GENERIC_READ, 0,
+                                              None, win32file.OPEN_EXISTING, 0, None)):
+                until(lambda: tab.eval("el('key-state').textContent.includes('недоступно')"))
+                assert tab.eval("el('catalog-check').disabled && !el('key-status').textContent"), "False key conflict"
+                tab.screenshot(screens, "key-unavailable")
+            until(lambda: tab.eval("el('key-replace').checkVisibility() && !el('catalog-check').disabled"))
+            assert tab.eval("!el('key-status').textContent"), "Spurious key conflict after recovery"
+            connection = instance.catalog_connection
+            result, _ = connection.save_key(connection.status()["revision"], marker + "-other")
+            assert result == "saved"
+            until(lambda: tab.eval("el('key-status').textContent.includes('изменился')"))
+            tab.screenshot(screens, "key-changed")
+            # The server replaced the file but could not verify it. Neither a poll nor F5 confirms the write.
+            save = connection.save_key
+            unavailable = {"state": "unavailable", "revision": "0" * 64}
+
+            def unverified(revision, key):
+                assert save(revision, key)[0] == "saved"
+                return "error", unavailable
+
+            tab.pointer_click("key-replace")
+            tab.pointer_click("key-input")
+            tab.call("Input.insertText", text=marker + "-unverified")
+            with patch.object(connection, "save_key", unverified), patch.object(connection, "status", return_value=unavailable):
+                tab.pointer_click("key-save")
+                until(lambda: tab.eval("el('key-state').textContent.includes('недоступно')"))
+            until(lambda: tab.eval("el('key-replace').checkVisibility()"))
+            assert tab.eval("el('catalog-check').disabled"), "Unverified write accepted on poll"
+            tab.call("Page.reload")
+            until(lambda: tab.eval("document.querySelector('#key-replace')?.checkVisibility()"))
+            assert tab.eval("el('catalog-check').disabled && el('key-status').textContent.length > 0"), "F5 cleared warning"
+            tab.screenshot(screens, "key-unverified")
+            provider.assert_not_called()
+            tab.call("Page.close")
+
+        # New server, new browser origin, same user. Neither launch nor a save may query the provider.
+        with Panel(None, catalog_mode="live") as instance, closing(ChromeTab(port, instance.open_url())) as tab:
+            until(lambda: tab.eval("document.querySelector('#key-replace')?.checkVisibility() && !location.hash"))
+            provider.assert_not_called()
+            tab.eval("el('catalog-check').focus()")
+            enter = dict(key="Enter", code="Enter", windowsVirtualKeyCode=13)
+            tab.call("Input.dispatchKeyEvent", type="keyDown", text="\r", **enter)
+            until(lambda: tab.eval("el('catalog-status').dataset.state === 'ready'"))
+            tab.call("Input.dispatchKeyEvent", type="keyDown", text="\r", autoRepeat=True, **enter)
+            tab.call("Input.dispatchKeyEvent", type="keyUp", **enter)
+            assert tab.eval("el('catalog-status').dataset.state === 'ready'"), "Held Enter restarted the check"
+            provider.assert_called_once()
+            assert tab.eval("el('catalog-results').textContent.includes('не проверены')")
+            tab.eval("document.querySelector('#catalog-results details.technical summary').focus()")
+            tab.key("Enter")
+            assert tab.eval("document.querySelector('#catalog-results details.technical[open]').innerText.includes('TLS')")
+            tab.screenshot(screens, "key-checked")
+            with patch.object(transport, "request", return_value=simulation.Reply(200, {"data": {}})):
+                tab.pointer_click("catalog-check")
+                until(lambda: tab.eval("el('catalog-status').dataset.state === 'error'"))
+                assert tab.eval("el('catalog-results').textContent.includes('XField ответил') && "
+                                "el('catalog-results').textContent.includes('Формат ответа')")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+            tab.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
+            tab.pointer_click("key-replace")
+            assert tab.eval("!el('key-input').value && el('key-input').type === 'password'")
+            tab.pointer_click("key-input")
+            tab.call("Input.insertText", text=marker + "-replacement")
+            assert tab.eval("document.documentElement.scrollWidth === document.documentElement.clientWidth")
+            tab.screenshot(screens, "key-replace")
+            tab.pointer_click("key-cancel")
+            assert tab.eval("!el('key-input')?.value")
+            # Drop only the acknowledgement. Restoring the tab must not send the value a second time.
+            tab.pointer_click("key-replace")
+            tab.pointer_click("key-input")
+            tab.call("Input.insertText", text=marker + "-new")
+            tab.eval("(() => {const send=WebSocket.prototype.send, receive=socket.onmessage; window.keyWrites=0;"
+                     "WebSocket.prototype.send=function(raw){if(JSON.parse(raw).type==='save_key')keyWrites++;"
+                     "send.call(this,raw);};socket.onmessage=e=>{if(JSON.parse(e.data).type==='connection')socket.close();"
+                     "else receive(e);};})()")
+            tab.pointer_click("key-save")
+            until(lambda: tab.eval("!authorized && keyWrites===1"))
+            assert tab.eval(f"!el('key-input')?.value && !JSON.stringify(sessionStorage).includes('{marker}')")
+            until(lambda: tab.eval("authorized && el('key-replace')?.checkVisibility() && !pending"))
+            assert tab.eval("keyWrites===1 && !el('catalog-results').textContent")
+            tab.call("Page.reload")
+            until(lambda: tab.eval("document.querySelector('#key-replace')?.checkVisibility() && !window.keyWrites"))
+            assert tab.eval("el('catalog-check').disabled && el('key-status').textContent.length > 0"), "Lost write warning"
+            tab.screenshot(screens, "key-interrupted")
+            tab.pointer_click("key-replace")
+            tab.pointer_click("key-cancel")
+            assert tab.eval("el('catalog-check').disabled")
+            tab.pointer_click("key-replace")
+            tab.pointer_click("key-input")
+            tab.call("Input.insertText", text=marker + "-confirmed")
+            tab.pointer_click("key-save")
+            until(lambda: tab.eval("!el('catalog-check').disabled && el('key-delete').checkVisibility()"))
+            tab.pointer_click("key-delete")
+            tab.screenshot(screens, "key-delete")
+            tab.pointer_click("key-confirm")
+            until(lambda: tab.eval("el('key-input')?.checkVisibility() && el('catalog-check').disabled"))
+            assert tab.eval("!el('catalog-results').textContent && !el('key-input').value")
+            assert provider.call_count == 2, "Unexpected request during key editing"
+
+
 def catalog_scenario(port, screens):
     from unittest.mock import patch
     from xfield_mcp.panel import Panel
@@ -244,15 +371,61 @@ def catalog_scenario(port, screens):
         tab.screenshot(screens, "catalog-first")
         tab.eval("el('catalog-check').focus()")
         tab.key("Enter")
-        until(lambda: tab.eval(f"el('catalog-results').textContent.includes('{QWEN}') && "
+        until(lambda: tab.eval("el('catalog-results').textContent.includes('seedream-5.5-edit') && "
                                f"el('catalog-results').textContent.includes('{I2V}')"))
         assert tab.eval("!document.querySelector('input[type=password]') && !localStorage.length")
+        assert tab.eval("document.querySelector('[data-kind=image]').innerText.includes('0,10 USD')"), "Missing flat rate"
+        assert tab.eval("!el('catalog-results').innerText.includes('Нет в профиле') && "
+                        "document.querySelectorAll('.catalog-model .catalog-calc').length === 3")
         tab.screenshot(screens, "catalog-checked")
+        assert tab.click(".catalog-model summary", KREA)
+        assert tab.eval("document.querySelector('.catalog-model[open]').innerText.includes('Варианты размера:')")
+        tab.screenshot(screens, "catalog-size")
+        assert tab.click(".catalog-model summary", KREA)
+        assert tab.click(".catalog-model summary", I2V)
+        tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView({block:'center'})")
+        tab.eval("document.querySelector('.catalog-model[open] select').focus()")
+        tab.key("Tab")
+        assert tab.eval("document.activeElement.matches('.catalog-model[open] input[type=range]')")
+        tab.key("ArrowRight")
+        tab.key("ArrowRight")
+        assert tab.eval("document.querySelector('.catalog-model[open] output').textContent.includes('0,26 USD')")
+        tab.eval("const size = document.querySelector('.catalog-model[open] select'); size.value='720p'; "
+                 "size.dispatchEvent(new Event('change'))")
+        assert tab.eval("document.querySelector('.catalog-model[open] output').textContent.includes('0,57 USD')")
+        assert tab.eval("document.querySelector('.catalog-model[open] select').length === 9")
+        tab.eval("const choice = document.querySelector('.catalog-model[open] select'); choice.value='1080p_square'; "
+                 "choice.dispatchEvent(new Event('change'))")
+        assert tab.eval("document.querySelector('.catalog-model[open] output').textContent.includes('0,96 USD')")
+        assert tab.eval("document.querySelector('.catalog-model[open] .catalog-price').textContent === '0,96 USD · 1080p_square · 7 с'")
+        tab.screenshot(screens, "catalog-estimate")
+        tab.eval("el('catalog-check').scrollIntoView({block:'center'})")
+        with patch("xfield_mcp.diagnostics.inspect_delivery", return_value=["ok", "ok"]):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && "
+                                   "el('catalog-results').textContent.includes('2 из 2')"))
+            tab.screenshot(screens, "catalog-delivery")
         tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
         tab.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
+        with patch("xfield_mcp.diagnostics.inspect_delivery", return_value=["ok", "tls"]):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("el('catalog-status').dataset.state==='partial'"))
+            assert tab.eval("document.querySelector('#catalog-results .technical[open]').innerText.includes('Сервер 2: ошибка TLS')")
+            assert tab.eval("el('catalog-status').textContent.includes('Оба каталога')")
+            tab.screenshot(screens, "catalog-delivery-partial")
+        tab.pointer_click("catalog-check")
+        until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && "
+                               "el('catalog-results').textContent.includes('не проверены')"))
         assert tab.eval("document.documentElement.scrollWidth === document.documentElement.clientWidth")
         tab.screenshot(screens, "catalog-narrow")
-        assert tab.click(".catalog-model summary", QWEN)
+        assert tab.click(".catalog-model summary", I2V)
+        tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView()")
+        assert tab.eval("document.documentElement.scrollWidth === document.documentElement.clientWidth && "
+                        "document.querySelector('.catalog-model[open] output').textContent.includes('0,19 USD')")
+        tab.screenshot(screens, "catalog-estimate-narrow")
+        assert tab.click(".catalog-model summary", I2V)
+        assert tab.click(".catalog-model summary", "seedream-5.5-edit")
+        assert tab.click(".catalog-model[open] .catalog-structure summary")
         assert tab.eval("document.querySelector('.catalog-model[open] pre').textContent.includes('image_urls')")
         tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView()")
         tab.screenshot(screens, "catalog-schema")
@@ -262,6 +435,23 @@ def catalog_scenario(port, screens):
             until(lambda: tab.eval("document.querySelectorAll('.catalog-group[data-state=denied]').length===2"))
             assert tab.eval("!document.querySelector('.catalog-model') && el('catalog-status').dataset.state==='error'")
             tab.screenshot(screens, "catalog-denied")
+        blocked = [dict(kind=kind, state="error", reason="tls", models=[]) for kind in ("image", "video")]
+        with patch("xfield_mcp.diagnostics.inspect_catalog", return_value=blocked):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("document.querySelectorAll('.catalog-group[data-state=error]').length===2"))
+            assert tab.eval("el('catalog-status').textContent.includes('TLS') && "
+                            "el('catalog-status').textContent.includes('ключ')"), "Missing TLS explanation"
+            assert tab.eval("document.documentElement.scrollWidth === document.documentElement.clientWidth")
+            tab.screenshot(screens, "catalog-tls-narrow")
+            tab.call("Emulation.setDeviceMetricsOverride", width=1100, height=1000, deviceScaleFactor=1, mobile=False)
+        dns = dict(kind="image", state="error", reason="dns", models=[])
+        with patch("xfield_mcp.diagnostics.inspect_catalog", return_value=[dns, dict(kind="video", state="empty", models=[])]):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("el('catalog-status').dataset.state==='partial'"))
+            assert tab.eval("document.querySelector('[data-kind=image]').textContent.includes('DNS') && "
+                            "!document.querySelector('[data-kind=video]').textContent.includes('DNS') && "
+                            "!el('catalog-status').textContent.includes('ключ')"), "Wrong scope for a single route failure"
+            tab.screenshot(screens, "catalog-dns-partial")
         original = simulation.SyntheticTransport.request
 
         def deny_video(transport, request, **kwargs):
@@ -269,13 +459,70 @@ def catalog_scenario(port, screens):
                 return simulation.Reply(403, {})
             return original(transport, request, **kwargs)
 
-        tab.call("Emulation.setDeviceMetricsOverride", width=1100, height=1000, deviceScaleFactor=1, mobile=False)
         with patch.object(simulation.SyntheticTransport, "request", deny_video):
             tab.pointer_click("catalog-check")
             until(lambda: tab.eval("el('catalog-status').dataset.state==='partial'"))
             assert tab.eval("document.querySelector('[data-kind=video]').dataset.state==='denied'")
-            assert tab.click(".catalog-model summary", QWEN)
+            assert tab.click(".catalog-model summary", "seedream-5.5-edit")
             tab.screenshot(screens, "catalog-partial")
+        def limited_offer(transport, request, **kwargs):
+            reply = original(transport, request, **kwargs)
+            for row in reply.data["data"]:
+                if row["id"] == I2V:
+                    row["pricing"]["expires_at"] = int(time.time()) + 4
+                    props = row["xfield"]["input_schema"]["properties"]
+                    props["resolution"]["default"] = "720p"
+                    props["duration"]["default"] = 6
+                if row["id"] == KREA:
+                    row["pricing"] = {"starting_at": "0.09", "private": "not for display"}
+                if row["id"] == "happywan-prime-pro-uncensored":
+                    props = row["xfield"]["input_schema"]["properties"]
+                    props["resolution"]["allOf"] = [{"enum": ["720p"]}]
+                    props["duration"]["const"] = 7
+                if row["id"] == "wan-3.0-prime-uncensored":
+                    row["xfield"]["input_schema"]["properties"]["resolution"]["default"] = "480p_portrait"
+                    rates = row["pricing"]["video_second"]
+                    del rates["480p_portrait"]
+                    rates["2160p"] = "0.01"
+            return reply
+
+        with patch.object(simulation.SyntheticTransport, "request", limited_offer):
+            tab.pointer_click("catalog-check")
+            until(lambda: tab.eval("el('catalog-status').dataset.state==='ready'"))
+            assert tab.click(".catalog-model summary", KREA)
+            assert tab.click(".catalog-model[open] .catalog-structure summary", "Структура тарифа")
+            assert tab.eval("document.querySelector('.catalog-model[open]').innerText.includes('Тариф не подтверждён') && "
+                            "!el('catalog-results').textContent.includes('not for display')")
+            assert tab.eval("const k = document.querySelector('.catalog-model[open]'); "
+                            "k.innerText.includes('LoRA') && k.innerText.includes('starting_at') && !k.querySelector('output')")
+            tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView({block:'center'})")
+            tab.screenshot(screens, "catalog-unconfirmed")
+            assert tab.click(".catalog-model summary", KREA)
+            assert tab.click(".catalog-model summary", "happywan-prime-pro-uncensored")
+            assert tab.eval("!document.querySelector('.catalog-model[open] .catalog-calc') && "
+                            "document.querySelector('.catalog-model[open]').innerText.includes('Только ставки')")
+            assert tab.click(".catalog-model[open] .catalog-rates summary")
+            tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView({block:'center'})")
+            tab.screenshot(screens, "catalog-rates-only")
+            assert tab.click(".catalog-model summary", "happywan-prime-pro-uncensored")
+            assert tab.click(".catalog-model summary", "wan-3.0-prime-uncensored")
+            assert tab.eval("const opts = document.querySelector('.catalog-model[open] select'); "
+                            "opts.length===9 && !opts.querySelector('[value=\\\"2160p\\\"]') && "
+                            "opts.querySelector('[value=\\\"480p_portrait\\\"]').disabled")
+            assert tab.eval("opts.value === '480p_portrait' && opts.closest('details').querySelector('.catalog-price')"
+                            ".textContent.includes('Нет ставки') && !opts.closest('details').innerText.includes('USD')")
+            tab.eval("document.querySelector('.catalog-model[open]').scrollIntoView({block:'center'})")
+            tab.screenshot(screens, "catalog-missing-rate")
+            assert tab.eval("opts.value = '720p'; opts.dispatchEvent(new Event('change')); "
+                            "opts.closest('details').querySelector('.catalog-price').textContent.includes('0,41 USD')")
+            assert tab.click(".catalog-model summary", "wan-3.0-prime-uncensored")
+            assert tab.click(".catalog-model summary", I2V)
+            assert tab.eval("document.querySelector('.catalog-model[open] output').textContent.includes('0,49 USD')")
+            tab.eval("document.querySelector('.catalog-model[open] select').focus()")
+            until(lambda: tab.eval("!document.querySelector('.catalog-model[open] output') && "
+                                   "document.activeElement.innerText.includes('Срок тарифа истёк')"))
+            tab.screenshot(screens, "catalog-expired")
+            tab.eval("el('catalog-check').scrollIntoView({block:'center'})")
         tab.pointer_click("catalog-check")
         until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && !!document.querySelector('.catalog-model')"))
         tab.call("Page.reload")
@@ -745,11 +992,22 @@ async def scenario(root, port, screens):
             until(lambda: tab.eval("!el('plans').children.length && document.activeElement===el('queue-title')"))
             assert tab.eval("el('queue-title').getClientRects().length > 0")
 
-            video = await prepare(first, "Синтетическое видео", "video.generate", I2V, (SQUARE_REF,), extra={"orientation": "portrait"})
+            (root / "inputs" / "clip.mp4").write_bytes(simulation._media("video")[1])
+            swap = await prepare(first, "Проверка первого кадра MP4", "video.generate", "minimax-h3-character-swap",
+                                 ("clip.mp4", "red.png"), extra={"duration": 30})
+            until(lambda: tab.click("#plans button", swap))
+            until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
+            assert tab.eval("el('caption-first').textContent === 'clip.mp4' && frames[0].naturalWidth === 16 && "
+                            "!el('request-body').textContent.includes('base64') && el('review').querySelectorAll('.refs img').length===2")
+            tab.screenshot(screens, "swap")
+            until(lambda: tab.click("#deny"))
+            until(lambda: tab.eval("!el('plans').children.length"))
+
+            video = await prepare(first, "Синтетическое видео", "video.generate", I2V, (SQUARE_REF,), extra={"resolution": "720p_portrait"})
             until(lambda: tab.click("#plans button", video))
             until(lambda: tab.eval("el('allow') && !el('allow').disabled"))
             assert tab.eval("!el('generation-params').open && [...el('generation-params').querySelectorAll('dt')].some(x=>"
-                            "x.textContent==='Ориентация' && x.nextElementSibling.textContent==='portrait')")
+                            "x.textContent==='Разрешение' && x.nextElementSibling.textContent==='720p_portrait')")
             assert tab.eval("el('review-title').textContent") == "Создание видео"
             assert tab.eval("['Длительность','Разрешение','Звук'].every(label=>[...el('review').querySelectorAll('dt')].some(e=>e.textContent===label))")
             assert tab.eval(f"el('compare-modes').hidden && el('caption-first').textContent === {json.dumps(SQUARE_REF)}")
@@ -1363,6 +1621,7 @@ def main():
                                     "title=null;if((await handler(event)).input.source_thread.title!=='Тред без названия')return false;"
                                     "fail=true;return reads===3 && (await handler(event)).input.source_thread.title==='Тред без названия';})()",
                                     await_promise=True), "Inactive Amp adapter contract failed"
+                connection_scenario(port, root, args.screens)
                 catalog_scenario(port, args.screens)
                 run_stdio(lambda: scenario(project, port, args.screens))
             finally:

@@ -112,9 +112,15 @@ class Contract(Rig, unittest.TestCase):
             (KREA, {"parameters": {"image_size": {"width": 2064, "height": 256}}}, "INVALID_INPUT"),
             (QWEN, {"references": ["red.png"] * 3}, "PREPARED"),
             (QWEN, {"references": ["red.png"] * 4}, "INVALID_INPUT"),
+            ("seedream-5.5-edit", {"operation": "image.edit", "references": ["red.png"],
+                                   "parameters": {"num_images": 2}}, "INVALID_INPUT"),
+            (WAN, {"references": ["red.png"], "parameters": {"num_images": 1}}, "PREPARED"),
+            (WAN, {"references": ["red.png"], "parameters": {"num_images": 2}}, "INVALID_INPUT"),
             (WAN, {"references": ["red.png"] * 9, "parameters": {"duration": 15}}, "PREPARED"),
             (WAN, {"references": ["red.png"] * 10}, "INVALID_INPUT"),
             (WAN, {"references": ["red.png"], "parameters": {"duration": 16}}, "INVALID_INPUT"),
+            (WAN, {"references": ["red.png"], "parameters": {"duration": 2.5}}, "INVALID_INPUT"),
+            ("pinkcherry-1.8", {"operation": "video.generate", "parameters": {"duration": 2.5}}, "INVALID_INPUT"),
             (WAN, {"references": ["red.png"], "parameters": {"duration": 7}, "ceiling": "0.26"}, "PREPARED"),
             (WAN, {"references": ["red.png"], "parameters": {"duration": 7}, "ceiling": "0.25"}, "PRICE_LIMIT"),
             (KREA, {"currency": "EUR"}, "PRICE_UNAVAILABLE"),
@@ -144,6 +150,156 @@ class Contract(Rig, unittest.TestCase):
         self.assertTrue(listing["stale"])
         self.transport.replies["GET", "/models?kind=image"] = Reply(503, {})
         self.assertEqual(self.prepare()["state"], "CATALOG_UNAVAILABLE")
+
+    def test_catalog_dimensions_can_omit_nested_closure_but_local_input_cannot(self):
+        route = ("GET", "/models?kind=image")
+        pricing = dict(currency="USD", unit="request", amount="0.10")
+        preset = dict(type="string", enum=["square", "portrait"])
+        dimensions = dict(type="object", required=["width", "height"],
+                          properties={axis: dict(type="integer") for axis in ("width", "height")})
+        size = dict(width=512, height=768)
+        for model, overrides in ((KREA, {}), ("qwen-image-edit-2511-nsfw",
+                                              dict(operation="image.edit", references=["red.png"]))):
+            mapping = self.app.adapter.maps[model]
+
+            def with_dimensions(spec):
+                option = dict(anyOf=[preset, spec], default="square")
+                return dict(mapping.schema, properties=dict(mapping.schema["properties"], image_size=option))
+
+            self.app.adapter.maps[model] = replace(mapping, schema=with_dimensions(dict(dimensions, additionalProperties=False)))
+            for value, state in (("portrait", "PREPARED"), (size, "PREPARED"),
+                                 (dict(size, extra=1), "INVALID_INPUT"),
+                                 ({"width": 512}, "INVALID_INPUT"), (dict(size, height=1.5), "INVALID_INPUT")):
+                with self.subTest(model=model, value=value):
+                    self.transport.replies[route] = Reply(200, {"data": [
+                        dict(id=model, xfield=dict(input_schema=with_dimensions(dimensions), pricing=pricing))]})
+                    result = self.prepare(model, parameters={"image_size": value}, **overrides)
+                    self.assertEqual(result["state"], state, result)
+                    if state == "PREPARED":
+                        self.assertEqual(result["settings"]["image_size"], value)
+            for spec in (dict(dimensions, additionalProperties=True),
+                         dict(dimensions, properties={"width": {"$ref": "fixture-ref"}, "height": dict(type="integer")}),
+                         dict(dimensions, properties=dict(dimensions["properties"], height=dict(type="integer", maximum=512))),
+                         dict(dimensions, properties=dict(dimensions["properties"], webhook_url=dict(type="string"))),
+                         dict(type="object")):
+                with self.subTest(model=model, spec=spec):
+                    self.transport.replies[route] = Reply(200, {"data": [
+                        dict(id=model, xfield=dict(input_schema=with_dimensions(spec), pricing=pricing))]})
+                    self.assertEqual(self.prepare(model, **overrides)["state"], "UNSUPPORTED_SCHEMA")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_catalog_never_closes_the_root_or_overlapping_one_of_alternatives(self):
+        mapping = self.app.adapter.maps[KREA]
+        dims = dict(type="object", properties=dict(width=dict(type="integer")), required=["width"])
+        extended = dict(dims, properties=dict(dims["properties"], height=dict(type="integer")),
+                        required=["width", "height"], additionalProperties=False)
+
+        def schema(option):
+            return dict(mapping.schema, properties=dict(mapping.schema["properties"], dimensions=option))
+
+        closed = schema(dict(oneOf=[dict(dims, additionalProperties=False), extended]))
+        self.app.adapter.maps[KREA] = replace(mapping, schema=closed)
+        for remote in ({k: v for k, v in closed.items() if k != "additionalProperties"},
+                       schema(dict(oneOf=[dims, extended]))):
+            with self.subTest(remote=remote):
+                self.transport.replies["GET", "/models?kind=image"] = Reply(200, {"data": [
+                    dict(id=KREA, input_schema=remote, pricing=dict(currency="USD", unit="request", amount="0.10"))]})
+                self.assertEqual(self.prepare(parameters={"dimensions": {"width": 512, "height": 768}})["state"],
+                                 "UNSUPPORTED_SCHEMA")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_catalog_supports_a_bounded_nullable_point_with_prefix_items(self):
+        mapping = self.app.adapter.maps[KREA]
+        axis = dict(type="number", minimum=0, maximum=1)
+        point = dict(type="array", minItems=2, maxItems=2, prefixItems=[axis, axis], items=False)
+
+        def schema(array):
+            option = dict(anyOf=[array, dict(type="null")], default=None)
+            return dict(mapping.schema, properties=dict(mapping.schema["properties"], subject_point=option))
+
+        self.app.adapter.maps[KREA] = replace(mapping, schema=schema(point))
+        remote = schema(dict(point, prefixItems=[dict(axis, description="synthetic x"), axis]))
+        route = ("GET", "/models?kind=image")
+        pricing = dict(currency="USD", unit="request", amount="0.10")
+        for value, state in ((None, "PREPARED"), ([0.25, 1], "PREPARED"), ([0.25], "INVALID_INPUT"),
+                             ([0.25, 1, 0], "INVALID_INPUT"), ([0.25, 1.1], "INVALID_INPUT"),
+                             (["0.25", 1], "INVALID_INPUT")):
+            with self.subTest(value=value):
+                self.transport.replies[route] = Reply(200, {"data": [dict(id=KREA, input_schema=remote, pricing=pricing)]})
+                result = self.prepare(parameters={"subject_point": value})
+                self.assertEqual(result["state"], state, result)
+                if state == "PREPARED":
+                    self.assertEqual(result["settings"]["subject_point"], value)
+        for array in (dict(point, maxItems=3, items=True), dict(point, prefixItems=[axis, {"$ref": "fixture-ref"}])):
+            with self.subTest(array=array):
+                remote = schema(array)
+                self.app.adapter.maps[KREA] = replace(mapping, schema=remote)
+                self.transport.replies[route] = Reply(200, {"data": [dict(id=KREA, input_schema=remote, pricing=pricing)]})
+                self.assertEqual(self.prepare()["state"], "UNSUPPORTED_SCHEMA")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_approval_requires_exactly_one_result_even_without_a_schema_default(self):
+        mapping = self.app.adapter.maps[KREA]
+        for minimum, state in ((2, "INVALID_INPUT"), (1, "PREPARED")):
+            props = dict(mapping.schema["properties"], num_images=dict(type="integer", minimum=minimum, maximum=4))
+            updated = replace(mapping, schema=dict(mapping.schema, properties=props))
+            self.app.adapter.maps[KREA] = self.transport.maps[KREA] = updated
+            plan = self.prepare()
+            self.assertEqual(plan["state"], state)
+        self.assertEqual(plan["settings"]["num_images"], 1)
+
+    def test_catalog_subset_never_sends_or_accepts_excluded_fields(self):
+        base = self.app.adapter.maps[KREA].schema
+        character = dict(type="object", properties={"path": dict(type="string", format="uri")})
+        excluded = dict(webhook_url=dict(type="string", format="uri"),
+                        character=character, characters=dict(type="array", items=character),
+                        loras=dict(type="array", items=character))
+        props = dict(base["properties"], **excluded)
+        steps = props["num_inference_steps"]
+        props["num_inference_steps"] = dict(steps, description="synthetic provider wording", examples=[12])
+        schema = dict(base, title="synthetic provider title", properties=props)
+        route = ("GET", "/models?kind=image")
+        pricing = dict(currency="USD", unit="request", amount="0.10")
+
+        def respond(remote):
+            self.transport.replies[route] = Reply(200, {"data": [dict(id=KREA, xfield=dict(input_schema=remote, pricing=pricing))]})
+
+        for field in excluded:
+            with self.subTest(field=field):
+                respond(schema)
+                self.assertEqual(self.prepare(parameters={field: None})["state"], "INVALID_INPUT")
+        for spec in ({"$ref": "fixture-ref"}, dict(type=42), {"$schema": "urn:fixture", "type": "string"},
+                     dict(type="array", items={"$schema": "urn:fixture", "type": "string"}),
+                     dict(allOf=[dict(type="string", default="https://unused.invalid")]),
+                     dict(anyOf=[dict(type="null"), dict(type="string", default="https://unused.invalid")])):
+            with self.subTest(webhook=spec):
+                respond(dict(schema, properties=dict(props, webhook_url=spec)))
+                self.assertEqual(self.prepare()["state"], "UNSUPPORTED_SCHEMA")
+        for remote in (dict(schema, required=[*schema["required"], "loras"]),
+                       dict(schema, properties=dict(props, webhook_url=dict(type="string", default="https://unused.invalid"))),
+                       dict(schema, properties=dict(props, loras=dict(excluded["loras"], default=[{"path": "fixture"}]))),
+                       dict(schema, properties=dict(props, loras=dict(type="array", items=dict(character, properties=dict(
+                           character["properties"], scale=dict(type="number", default=1)))))),
+                       dict(schema, dependentRequired={"prompt": ["webhook_url"]}),
+                       dict(schema, allOf=[dict(type="object", additionalProperties=False,
+                                                properties={"character": dict(type="string")})]),
+                       dict(schema, properties=dict(props, num_inference_steps=dict(steps, **{"$ref": "fixture-ref"}))),
+                       dict(schema, properties=dict(props, num_inference_steps=dict(steps, maximum=19))),
+                       dict(schema, properties=dict(props, num_inference_steps=dict(steps, default=11)))):
+            with self.subTest(remote=remote):
+                respond(remote)
+                self.assertEqual(self.prepare()["state"], "UNSUPPORTED_SCHEMA")
+        respond(schema)
+        self.assertEqual(self.prepare(parameters={"num_inference_steps": 21})["state"], "INVALID_INPUT")
+        respond(schema)
+        plan = self.prepare()
+        self.assertEqual(plan["state"], "PREPARED", plan)
+        self.assertTrue(self.approve(plan))
+        respond(dict(schema, description="another annotation"))
+        self.assertEqual(self.submit(plan)["state"], "ACCEPTED")
+        self.assertEqual(self.transport.count("POST"), 1)
+        self.assertEqual(json.loads(self.transport.last_post.body),
+                         dict(prompt="only synthetic", num_inference_steps=12, num_images=1, image_size="square"))
 
     def test_prepare_checks_live_catalog_without_falling_back_to_a_warm_cache(self):
         route = "/models?kind=image"
@@ -178,6 +334,114 @@ class Contract(Rig, unittest.TestCase):
         self.assertEqual(self.transport.count("GET", route), 3)
         self.assertEqual(self.transport.count("GET", "/models?kind=video"), 0)
         self.assertEqual(self.transport.count("POST"), 1)
+
+    def test_nested_schema_with_matching_catalog_price_can_submit(self):
+        schema = self.app.adapter.maps[KREA].schema
+        pricing = dict(currency="USD", unit="request", rates={"": "0.100"})
+        route = ("GET", "/models?kind=image")
+        for legacy in ({}, {"input_schema": schema}):
+            with self.subTest(legacy=bool(legacy)):
+                reply = Reply(200, {"data": [
+                    dict(id=KREA, xfield=dict(input_schema=schema, pricing=pricing), **legacy)]})
+                self.app.adapter.cache.clear()
+                self.transport.replies[route] = reply
+                self.assertIn("input_schema", self.call("describe_model", model_id=KREA))
+                self.transport.replies[route] = reply
+                plan = self.prepare(prompt=str(bool(legacy)))
+                self.assertEqual((plan["state"], plan.get("amount")), ("PREPARED", "0.10"), plan)
+                self.assertTrue(self.approve(plan))
+                self.transport.replies[route] = reply
+                self.assertEqual(self.submit(plan)["state"], "ACCEPTED")
+        self.assertEqual(self.transport.count("POST"), 2)
+
+    def test_per_resolution_rate_checks_exact_selected_key_without_guessing(self):
+        schema = self.app.adapter.maps[WAN].schema
+        route = ("GET", "/models?kind=video")
+        for rates, state in (({"480p": "0.037", "720p": "0.081"}, "PREPARED"),
+                             ({"720p": "0.037"}, "PRICE_UNAVAILABLE"),
+                             ({"480p": "0.0370000001"}, "PRICE_UNAVAILABLE")):
+            with self.subTest(rates=rates):
+                pricing = dict(currency="USD", unit="second", by_resolution=rates)
+                self.transport.replies[route] = Reply(200, {"data": [
+                    dict(id=WAN, xfield=dict(input_schema=schema, tariff=pricing))]})
+                plan = self.prepare(WAN, references=["red.png"], parameters={"resolution": "480p", "duration": 7})
+                self.assertEqual(plan["state"], state, plan)
+                if state == "PREPARED":
+                    self.assertEqual(plan["amount"], "0.26")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_conflicting_schema_never_falls_back_to_the_local_match(self):
+        schema = self.app.adapter.maps[KREA].schema
+        wrong = dict(type="object")
+        for flat, nested in ((schema, wrong), (wrong, schema), (schema, None)):
+            with self.subTest(flat=flat, nested=nested):
+                self.transport.replies["GET", "/models?kind=image"] = Reply(200, {"data": [
+                    dict(id=KREA, input_schema=flat, xfield=dict(input_schema=nested))]})
+                self.assertEqual(self.prepare()["state"], "UNSUPPORTED_SCHEMA")
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_reserve_invalidates_consent_when_only_remote_tariff_changes(self):
+        schema = self.app.adapter.maps[KREA].schema
+        pricing = dict(currency="USD", unit="request", rates={"": "0.10"})
+        route = "/models?kind=image"
+
+        def catalog(**fields):
+            self.transport.replies["GET", route] = Reply(200, {"data": [dict(id=KREA, input_schema=schema, **fields)]})
+
+        changes = (dict(pricing=dict(pricing, rates={"": "0.0999999999"})),  # Still rounds to $0.10.
+                   {}, dict(pricing=dict(pricing, expires_at=int(self.now))),
+                   dict(pricing=pricing, tariff=dict(pricing, currency="EUR")),
+                   dict(pricing=dict(pricing, rates={"": "private malformed price"})))
+        for index, fields in enumerate(changes):
+            with self.subTest(fields=fields):
+                catalog(pricing=pricing)
+                plan = self.prepare(prompt=f"synthetic change {index}")
+                self.assertEqual(plan["state"], "PREPARED", plan)
+                self.assertTrue(self.approve(plan))
+                catalog(**fields)
+                self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
+                catalog(pricing=pricing)
+                self.assertEqual(self.submit(plan)["state"], "UNKNOWN_PLAN")
+        self.assertEqual(self.call("list_jobs")["jobs"], [])
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_new_quote_during_dispatch_invalidates_the_reserved_request(self):
+        plan = self.prepare()
+        self.assertTrue(self.approve(plan))
+        ready, resume = Event(), Event()
+        submit = self.app.adapter.submit
+
+        def paused(*args):
+            ready.set()
+            self.assertTrue(resume.wait(10))
+            return submit(*args)
+
+        with patch.object(self.app.adapter, "submit", paused), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.submit, plan)
+            try:
+                self.assertTrue(ready.wait(5))
+                self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.11"),))
+                self.assertEqual(self.prepare(prompt="other")["state"], "PRICE_UNAVAILABLE")
+            finally:
+                resume.set()
+            result = first.result(timeout=5)
+        self.assertEqual(self.transport.count("POST"), 0)
+        self.assertEqual(result["state"], "NOT_SENT")
+        self.assertEqual(self.submit(plan), result)
+        self.assertEqual(self.app.journal.policy_and_budget()[1]["active"], 0)
+
+    def test_catalog_expiry_limits_the_displayed_quote_and_allows_an_unchanged_recheck(self):
+        expires = int(self.now + 10)
+        reply = self.transport._catalog("/models?kind=image")
+        offer = next(row for row in reply.data["data"] if row["id"] == KREA)
+        offer["pricing"]["expires_at"] = expires
+        self.transport.replies["GET", "/models?kind=image"] = reply
+        plan = self.prepare()
+        self.assertEqual(plan["price"]["expires_at"], expires)
+        self.assertTrue(self.approve(plan))
+        self.now += 9
+        self.transport.replies["GET", "/models?kind=image"] = reply
+        self.assertEqual(self.submit(plan)["state"], "ACCEPTED")
 
     def test_consent_cannot_be_sent_by_mcp_and_expiry_and_refusal_are_closed(self):
         plan = self.prepare()

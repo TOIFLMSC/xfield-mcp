@@ -8,16 +8,16 @@ import socket
 import struct
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from queue import SimpleQueue
 from select import select
 
 import av
 
-from .adapter import Adapter
+from .adapter import CHARACTER_SWAP, Adapter
 from .common import Fault, canonical, digest
 from .journal import WAITING_STATES
 from .policy import Policy, money_units
@@ -29,6 +29,8 @@ OPEN_TTL = 90
 AUTH_TIMEOUT = 10
 CHANNEL_TIMEOUT = 35
 READ_COMPLETION_POLL = 0.25
+FRAME_LIMIT = 8192
+SAVE_KEY_FRAME_LIMIT = 6 * (4096 + 64) + 128  # Key and revision may both use six-byte JSON escapes.
 WS_MAGIC = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 STATIC = {path: (kind, Path(__file__).with_name(file).read_bytes()) for path, kind, file in (
     ("/", "text/html; charset=utf-8", "panel.html"),
@@ -43,6 +45,13 @@ REVIEW_ERRORS = {"STALE_PLAN": "План устарел: эта операция
                  "PLAN_EXPIRED": "Срок плана истёк. Подготовьте новый план."}
 
 
+def _reflects_key_fragment(encoded, key):
+    # Reject recognizable chunks echoed in projected IDs/schema names. Smaller matches are often incidental.
+    width = 8
+    parts = {key[i:i + width] for i in range(len(key) - width + 1)}
+    return bool(parts) and any(encoded[i:i + width] in parts for i in range(len(encoded) - width + 1))
+
+
 class Panel(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = False
@@ -53,7 +62,10 @@ class Panel(ThreadingHTTPServer):
         self.mode = app.mode if app is not None else catalog_mode
         if self.mode not in ("live", "simulate"):
             raise ValueError
-        self.key_requests = SimpleQueue()
+        self.catalog_connection = None
+        if app is None and self.mode == "live":
+            from .live import CatalogConnection
+            self.catalog_connection = CatalogConnection()
         self.catalog_worker = ThreadPoolExecutor(1, thread_name_prefix="xfield-catalog")
         self.catalog_busy = threading.Lock()
         self.previews = SessionPreviews()
@@ -103,13 +115,16 @@ class Panel(ThreadingHTTPServer):
         except Exception:
             return False
 
-    def check_catalog(self, closed):
+    def check_catalog(self, closed, revision=None):
+        connection = self.catalog_connection
+        stamp = revision if connection is not None else None
+        catalog_fault = None
         try:
-            from .diagnostics import inspect_catalog
+            from .diagnostics import inspect_catalog, inspect_delivery
             from .simulation import SyntheticTransport
             from .transport import HTTPTransport
 
-            maps, allowed, key, stamp = {}, (), None, None
+            maps, allowed, key, hosts = {}, (), None, ()
             if self.app is not None:
                 source = self.app.adapter
                 if source.connection:
@@ -117,24 +132,37 @@ class Panel(ThreadingHTTPServer):
                     profile, revision = source.connection.check_ready()
                     stamp = revision, generation
                     maps, allowed = profile.maps, profile.allowed
+                    hosts = profile.hosts
                     key = source.connection.credential()
                 else:
                     maps, allowed = source.maps, source.allowed
+            if connection is not None:
+                @contextmanager
+                def hold_credential():
+                    nonlocal catalog_fault
+                    if catalog_fault is not None:
+                        raise Fault(catalog_fault)
+                    try:
+                        with connection.hold_credential(revision) as key:
+                            if closed.is_set() or self.closing:
+                                raise Fault("SESSION_ENDED")
+                            yield key
+                    except Fault as fault:
+                        if fault.code in ("CATALOG_STORAGE", "CATALOG_BUSY", "CATALOG_CHANGED"):
+                            catalog_fault = fault.code
+                        raise
+
+                def credential():
+                    if closed.is_set() or self.closing:
+                        raise Fault("SESSION_ENDED")
+                    with hold_credential() as key:
+                        return key
+
+                key = credential()  # Fail before transport creation, including for a stale or empty revision.
+                transport = HTTPTransport(credential, catalog_only=True, catalog_credential_guard=hold_credential)
             elif self.mode == "live":
-                # Only the tray's native dialog handles the key. Never await it on the channel thread.
-                prompt = Future()
-                self.key_requests.put((prompt, closed))
-                # Keep the single prompt slot until the tray acknowledges destruction.
-                while not prompt.done():
-                    if self.closing:
-                        return "cancelled", [], None
-                    time.sleep(0.05)
-                key = prompt.result()
-                if key is None:
-                    return "cancelled", [], None
-            if self.mode == "live":
                 if not key or not re.fullmatch(r"[!-~]{1,4096}", key):
-                    return "error", [], None
+                    return "error", {}, None
 
                 def credential():
                     if closed.is_set() or self.closing or not self.catalog_current(stamp):
@@ -145,13 +173,31 @@ class Panel(ThreadingHTTPServer):
             else:
                 transport = self.app.adapter.transport if self.app else SyntheticTransport(None)
             if closed.is_set() or self.closing:
-                return "cancelled", [], None
-            catalogs = inspect_catalog(Adapter(transport, maps, allowed, (), time.time))
-            if key and key in canonical(catalogs).decode("ascii"):
-                return "error", [], None  # Even a syntactically valid model ID may echo the credential.
-            return "ready", catalogs, stamp
+                return "cancelled", {}, None
+            catalogs = inspect_catalog(Adapter(transport, maps, allowed, (), time.time,
+                                               offers=self.app.adapter.offers if self.app else None))
+            if catalog_fault is not None:
+                raise Fault(catalog_fault)  # Catalog inspection isolates per-kind faults; storage failures stop the whole check.
+            if key:
+                encoded = canonical(catalogs).decode("ascii")
+                if key in encoded or connection is not None and _reflects_key_fragment(encoded, key):
+                    return "error", {}, stamp if connection is not None else None
+            delivery = inspect_delivery(transport, hosts, lambda: closed.is_set() or self.closing
+                                        or not self.catalog_current(stamp))
+            if delivery is None:
+                return "changed", {}, None
+            result = dict(catalogs=catalogs, delivery=delivery,
+                          api_responded=getattr(transport, "api_responded", False) is True)
+            return "ready", result, stamp
+        except Fault as fault:
+            if connection is not None:
+                if fault.code in ("CATALOG_STORAGE", "CATALOG_BUSY"):
+                    return "unavailable", {}, None
+                if fault.code == "CATALOG_CHANGED":
+                    return "changed", {}, None
+            return "error", {}, stamp if connection is not None else None
         except Exception:
-            return "error", [], None  # Never relay an exception, provider response or credential.
+            return "error", {}, stamp if connection is not None else None  # Never relay exceptions or credentials.
         finally:
             self.catalog_busy.release()
 
@@ -289,19 +335,24 @@ class Handler(BaseHTTPRequestHandler):
         media_ready = threading.Event()
         media_ready.set()
         actions = Actions(self.server.app, self.server.previews)
+        connection = self.server.catalog_connection
+        catalog_fields = {"type"} if connection is None else {"type", "revision"}
         worker = None
         catalog = None
 
         def read_media(payload, finished):
             try:
+                revision = None
                 if finished is None:
                     reply = actions.request(payload)
                 else:
-                    state, catalogs, stamp = finished.result()
-                    if not self.server.catalog_current(stamp):
-                        state, catalogs = "changed", []
-                    reply = dict(type="catalog", state=state, catalogs=catalogs)
-                self.frame(1, canonical(reply), ready=media_ready)
+                    state, result, stamp = finished.result()
+                    if connection is not None:
+                        revision = stamp
+                    elif not self.server.catalog_current(stamp):
+                        state, result = "changed", {}
+                    reply = dict(type="catalog", state=state, catalogs=[]) | result
+                self.frame(1, canonical(reply), ready=media_ready, catalog_revision=revision)
             except Exception:
                 # Close the channel rather than leaving a request without a reply or logging private data.
                 self.stop_channel()
@@ -328,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
             self.frame(1, canonical(ready))
             while True:
                 self.wait_for_frame(media_ready)
-                opcode, payload = self.read_frame()
+                opcode, payload = self.read_frame(limit=SAVE_KEY_FRAME_LIMIT if connection is not None else FRAME_LIMIT)
                 if opcode == 8:
                     self.frame(8, struct.pack("!H", 1000))
                     return
@@ -340,6 +391,10 @@ class Handler(BaseHTTPRequestHandler):
                     except (ValueError, RecursionError):
                         msg = None
                     verb = msg.get("type") if isinstance(msg, dict) else None
+                    save = verb == "save_key" and set(msg) == {"type", "revision", "key"}
+                    if len(payload) > FRAME_LIMIT and (not save or not isinstance(msg["key"], str) or len(msg["key"]) > 4096
+                                                      or not isinstance(msg["revision"], str) or len(msg["revision"]) > 64):
+                        raise ValueError
                     if (self.server.app is not None and verb == "revoke" and set(msg) == {"type", "action", "revoke_id"}
                             and type(msg["revoke_id"]) is int and 0 < msg["revoke_id"] <= 2**31 - 1):
                         # Only the existing revoke verb can bypass a media read, using this connection's token.
@@ -348,11 +403,14 @@ class Handler(BaseHTTPRequestHandler):
                     elif not media_ready.is_set():
                         self.frame(8, struct.pack("!H", 1008))
                         return
-                    elif verb in ("catalog", "catalog_status") and set(msg) == {"type"}:
+                    elif (verb == "catalog_status" and set(msg) == {"type"}
+                          or verb == "catalog" and set(msg) == catalog_fields
+                          and (connection is None or isinstance(msg["revision"], str))):
                         state = "pending"
                         if verb == "catalog":
                             if self.server.catalog_busy.acquire(blocking=False):
-                                catalog = self.server.catalog_worker.submit(self.server.check_catalog, self.channel_closed)
+                                catalog = self.server.catalog_worker.submit(self.server.check_catalog, self.channel_closed,
+                                                                            msg.get("revision"))
                             else:
                                 state = "busy"
                         elif catalog is None:
@@ -366,8 +424,24 @@ class Handler(BaseHTTPRequestHandler):
                     elif self.server.app is None:
                         if msg == {"type": "view"}:
                             reply = dict(type="view", mode=self.server.mode, catalog_only=True)
+                            if connection is not None:
+                                reply["connection"] = connection.status()
+                        elif connection is not None and (save or verb == "delete_key" and set(msg) == {"type", "revision"}):
+                            try:
+                                if worker is not None:
+                                    worker.join()  # Finish releasing this socket's preceding catalog delivery guard.
+                                if not isinstance(msg["revision"], str):
+                                    state, status = "invalid", connection.status()
+                                elif save:
+                                    state, status = connection.save_key(msg["revision"], msg["key"])
+                                else:
+                                    state, status = connection.delete_key(msg["revision"])
+                                reply = dict(type="connection", state=state, connection=status)
+                            finally:
+                                del msg, payload
                         else:
                             reply = dict(type="error", state="INVALID_PANEL_REQUEST")
+                            del msg, payload
                         self.frame(1, canonical(reply))
                     elif verb in ("view", "review", "preview"):
                         start_read(payload)
@@ -422,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
             data.extend(chunk)
         return data
 
-    def read_frame(self, deadline=None):
+    def read_frame(self, deadline=None, *, limit=FRAME_LIMIT):
         # Browser protocol: masked final text and control frames only, no extensions.
         if deadline is None:
             deadline = time.monotonic() + CHANNEL_TIMEOUT
@@ -435,18 +509,26 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError
         if size == 126:
             size, = struct.unpack("!H", self.exact(2, deadline))
-            if not 126 <= size <= 8192:
+            if not 126 <= size <= limit:
                 raise ValueError
         mask, data = self.exact(4, deadline), self.exact(size, deadline)
         return opcode, bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
 
-    def frame(self, opcode, data, *, ready=None):
-        size = len(data)
-        length = bytes([size]) if size <= 125 else (b"\x7e" + struct.pack("!H", size) if size <= 65535
-                                                   else b"\x7f" + struct.pack("!Q", size))
-        with self.writes:
+    def frame(self, opcode, data, *, ready=None, catalog_revision=None):
+        with self.writes, ExitStack() as guard:
             if self.channel_closed.is_set():
                 return
+            if catalog_revision is not None:
+                try:
+                    if not guard.enter_context(self.server.catalog_connection.guard_delivery(catalog_revision)):
+                        data = canonical(dict(type="catalog", state="changed", catalogs=[]))
+                except Fault as fault:
+                    if fault.code not in ("CATALOG_STORAGE", "CATALOG_BUSY"):
+                        raise
+                    data = canonical(dict(type="catalog", state="unavailable", catalogs=[]))
+            size = len(data)
+            length = bytes([size]) if size <= 125 else (b"\x7e" + struct.pack("!H", size) if size <= 65535
+                                                       else b"\x7f" + struct.pack("!Q", size))
             if ready is not None:
                 ready.set()  # A peer may send its next ordinary request as soon as this frame reaches it.
             self.wfile.write(bytes([128 | opcode]) + length + data)
@@ -679,7 +761,8 @@ class Actions:
             if job_id and (job is None or job["plan_id"] != plan_id or not approved.matches(job)):
                 return response
 
-            references, base = reopened_entries(self.app.root / "inputs", approved.references)
+            video_first = approved.details["model_id"] == CHARACTER_SWAP
+            references, base = reopened_entries(self.app.root / "inputs", approved.references, video_first)
             result, same_view = None, False
             reason = "Результат ещё не получен локально."
             if job is not None and job["state"] == "COMPLETED" and job["result"]:

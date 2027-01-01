@@ -36,7 +36,13 @@ Open **Каталоги** in the panel, then choose **Проверить кат�
 .\.venv\Scripts\python.exe -B -X utf8 run.py --manual --catalog
 ```
 
-This opens Manual in simulation. It does not contact XField. Expand a model to inspect its input structure. Without a local map, Manual cannot confirm a match. Close the session from the tray. See [live integration notes](docs/live.md) before using any credentials.
+This opens Manual in simulation. It does not contact XField or access saved keys. The standalone demo has four image and six video models with **synthetic** schemas and prices. Expand a model to see the input structure and, where applicable, select a resolution and duration. The estimate rounds the total up to hundredths. This calculator never edits a plan or grants consent. Without a local map, Manual cannot confirm a match. Close the session from the tray.
+
+For the catalog Krea and Qwen examples use `num_inference_steps`. For Wan and HappyWan choose one of nine `resolution` values, e.g. `720p_portrait` or `1080p_square`, rather than a separate orientation. Missing rates are not inferred from the landscape price. A field shown in diagnostics is not necessarily available to the agent. Check `unsupported_fields` in `describe_model`. Each approval covers one result: `num_images` must be 1 even if the provider schema allows more.
+
+In simulation, `seedream-5.5-edit` and `wan-2.7-edit` accept 1–9 local images. For `minimax-h3-character-swap`, pass `references` as a local MP4 (up to 20,000,000 bytes) followed by 1–3 images, and `duration` between 4 and 30 seconds. Manual shows a still from the video, not the full clip. The MP4 input path is **simulation only**. Call `describe_model` for the selected model's limits. Never pass links or file contents in parameters.
+
+Only the [standalone live catalog page](docs/live.md#read-the-catalogs-before-provisioning) lets you save a dedicated API key in Manual. **Сохранить ключ** stores it locally for the current Windows user. **Проверить каталоги** makes a separate request for each catalog. Saving the key does not grant permission to submit jobs.
 
 The manual check is optional and never grants consent. For each new plan, `prepare` reads the selected model's catalog again, even after a recent check. Before reserving an approved submission, `submit` repeats that read and compares the request with the approved snapshot. If the catalog is unavailable or the model no longer matches, no job is sent. Looking up an existing job does not trigger this preflight.
 

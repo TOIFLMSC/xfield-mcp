@@ -2,7 +2,7 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from threading import Condition, RLock
@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from .adapter import API_REVISION, Request
+from .adapter import API_REVISION, CHARACTER_SWAP, Request, video_input_disabled
 from .common import Fault, bounded_json, canonical, digest, ok, segment
 from .files import checked_result, publish_result, read_reference
 from .journal import TERMINAL, WAITING_STATES
@@ -228,8 +228,10 @@ class Service:
             return ok("MODEL", **self.adapter.describe(model_id))
 
     def _compile(self, model_id, operation, prompt, parameters, references, ceiling, currency):
+        inputs = self.root / "inputs"
         return self.adapter.prepare(model_id, operation, prompt, parameters, references,
-                                    lambda name: read_reference(self.root / "inputs", name), ceiling, currency)
+                                    lambda name: read_reference(inputs, name), ceiling, currency,
+                                    read_video_reference=lambda name: read_reference(inputs, name, video=True))
 
     def _retired_state(self, plan_id):
         record = self.retired.get(plan_id)
@@ -249,6 +251,8 @@ class Service:
         return policy
 
     def prepare(self, model_id, operation, prompt, parameters, references, ceiling, currency, source_thread=None):
+        if model_id == CHARACTER_SWAP and self.adapter.connection:
+            raise video_input_disabled()
         if source_thread is not None:
             label = source_thread["title"].strip()
             if not label or any(category(char)[0] == "C" or category(char) in {"Zl", "Zp"} for char in source_thread["title"]):
@@ -285,7 +289,7 @@ class Service:
                 plan = Plan(uuid4().hex, model_id, operation, prompt, deepcopy(parameters), tuple(references), ceiling,
                             currency, min(now + PLAN_TTL, tariff_expiry), snap, settings, amount, map_hash, schema_hash,
                             kind, op_key, generation, policy.revision, slots, mapping.slots, connection_rev,
-                            self._price_details(mapping, settings), body_hash, source_thread=source_thread)
+                            self._price_details(mapping, settings, tariff_expiry), body_hash, source_thread=source_thread)
                 plan = replace(plan, fingerprint=plan.stamp(self.journal.context, body_hash))
                 self.plans[plan.plan_id] = plan
             return ok("PREPARED", plan_id=plan.plan_id, fingerprint=plan.fingerprint, request_sha256=body_hash,
@@ -294,8 +298,8 @@ class Service:
                       price=deepcopy(plan.price), model_id=model_id, operation=operation, reference_count=len(references))
 
     @staticmethod
-    def _price_details(mapping, settings):
-        return dict(type="estimate", source=mapping.tariff_source, expires_at=mapping.tariff_expiry,
+    def _price_details(mapping, settings, expiry):
+        return dict(type="estimate", source=mapping.tariff_source, expires_at=expiry,
                     unit="second" if mapping.per_second else "request", rounding="ceiling_cent",
                     quantity=settings["duration"] if mapping.per_second else 1,
                     rate=dict(mapping.rates)[settings["resolution"] if mapping.per_second else ""])
@@ -307,32 +311,36 @@ class Service:
             if plan is None:
                 return self._job(job)
             state, request_id, delay = "UNKNOWN_SUBMISSION", None, 0
-            dispatch_fault = None
             sent_possible = False
 
-            def before_send():
-                nonlocal dispatch_fault, sent_possible
-                try:
-                    if self.adapter.connection and self.adapter.connection.check_ready(paid=True)[1] != plan.connection_revision:
-                        raise Fault("POLICY_CHANGED")
-                    self.journal.before_post(plan, job["job_id"])
-                except Fault as exc:
-                    dispatch_fault = exc.code if exc.code in ("PLAN_EXPIRED", "POLICY_CHANGED") else "NOT_SENT"
-                    return False
-                sent_possible = True
-                return True
+            @contextmanager
+            def post_guard():
+                nonlocal sent_possible
+                if self.adapter.connection and self.adapter.connection.check_ready(paid=True)[1] != plan.connection_revision:
+                    raise Fault("POLICY_CHANGED")
+                self.journal.before_post(plan, job["job_id"])
+                # Serialize the last quote check and the first write with catalog observations.
+                with self.adapter.offers.lock:
+                    mapping = self.adapter.maps.get(plan.model_id)
+                    if not mapping or self.adapter.offers.fingerprint(plan.model_id, mapping) != plan.map_hash:
+                        raise Fault("NOT_SENT")
+                    if self.now() >= plan.expires_at:
+                        raise Fault("PLAN_EXPIRED")
+                    sent_possible = True
+                    yield
 
             try:
-                reply = self.adapter.submit(plan.snapshot, job["job_id"], before_send)
+                reply = self.adapter.submit(plan.snapshot, job["job_id"], post_guard)
                 if reply is None:
-                    state = dispatch_fault or "NOT_SENT"
+                    state = "NOT_SENT"
                 elif reply.status in REJECTED:
                     state = REJECTED[reply.status]
                 elif reply.status in (200, 202) and isinstance(reply.data, dict) and segment(reply.data.get("request_id")):
                     if self._matches_model(plan.model_id, reply.data):
                         state, request_id, delay = "ACCEPTED", reply.data["request_id"], reply.retry_after
-            except (Fault, OSError, ValueError, sqlite3.Error):
-                state = "UNKNOWN_SUBMISSION" if sent_possible else "NOT_SENT"
+            except (Fault, OSError, ValueError, sqlite3.Error) as exc:
+                if not sent_possible:
+                    state = exc.code if isinstance(exc, Fault) and exc.code in ("PLAN_EXPIRED", "POLICY_CHANGED") else "NOT_SENT"
             try:
                 return self._job(self.journal.submitted(job["job_id"], state, request_id, delay))
             except (Fault, sqlite3.Error, OSError):
@@ -353,13 +361,13 @@ class Service:
                 raise Fault(state)
         try:
             connection_rev = self.adapter.refresh_connection(paid=True)
-            snap, settings, _, amount, map_hash, schema_hash, kind, _ = self._compile(
+            snap, settings, _, amount, map_hash, schema_hash, kind, expiry = self._compile(
                 plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, plan.ceiling, plan.currency)
             mapping = self.adapter.maps[plan.model_id]
             actual = replace(plan, snapshot=snap, settings=settings, amount=amount, map_hash=map_hash,
                              schema_hash=schema_hash, kind=kind, account_slots=self.adapter.account_slots,
                              model_slots=mapping.slots, connection_revision=connection_rev,
-                             price=self._price_details(mapping, settings)).stamp(self.journal.context)
+                             price=self._price_details(mapping, settings, min(expiry, plan.price["expires_at"]))).stamp(self.journal.context)
         except Fault:
             actual = None
         body_hash = digest(plan.snapshot.body)

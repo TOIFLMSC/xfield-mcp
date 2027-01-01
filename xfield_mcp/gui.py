@@ -142,6 +142,9 @@ class Review(tk.Toplevel):
 
     def _render(self, view, plan):
         body = json.loads(plan.snapshot.body)
+        if "video_url" in body:
+            # The legacy reviewer cannot verify a video reference; do not render or approve it.
+            raise ValueError
         refs = body.pop("image_urls", body.pop("image_url", []))
         refs = [refs] if isinstance(refs, str) else refs
         if len(refs) != len(plan.references):

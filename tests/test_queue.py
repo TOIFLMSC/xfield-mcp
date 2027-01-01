@@ -295,14 +295,14 @@ class Queue(Rig, unittest.TestCase):
         self.assertEqual(self.transport.count("POST"), 2)
 
     def test_operation_key_is_stable_across_roots_and_property_order(self):
-        first = self.prepare(parameters={"image_size": {"height": 512, "width": 256}, "steps": 8})
+        first = self.prepare(parameters={"image_size": {"height": 512, "width": 256}, "num_inference_steps": 8})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             simulation.initialize(root)
             other, _, _ = simulation.open_session(root, now=lambda: self.now)
             try:
                 args = dict(model_id=KREA, operation="image.generate", prompt="only synthetic", references=[],
-                            currency="USD", ceiling="1", parameters={"steps": 8, "image_size": {"width": 256, "height": 512}})
+                            currency="USD", ceiling="1", parameters={"num_inference_steps": 8, "image_size": {"width": 256, "height": 512}})
                 equivalent = other.call("prepare", args)
                 self.assertEqual(first["operation_key"], equivalent["operation_key"])
                 args["parameters"]["seed"] = 0

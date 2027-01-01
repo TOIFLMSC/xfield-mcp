@@ -9,15 +9,176 @@ from pathlib import Path
 
 import anyio
 from anyio.streams.buffered import BufferedByteReceiveStream
+from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from test_contract import I2V, KREA, QWEN, TEST_POLICY, WAN, png
+from tests.test_contract import I2V, KREA, QWEN, TEST_POLICY, WAN, png
 from xfield_mcp import simulation
+from xfield_mcp.adapter import ORIGIN, Request
 from xfield_mcp.stdio_loop import run_stdio
 
 PACKAGE = Path(__file__).resolve().parents[1]
 OFFLINE = ["-B", "-S", "-m", "tests.offline_acceptance"]
+QWEN_CATALOG = "qwen-image-edit-2511-nsfw"
+EDITS = ("seedream-5.5-edit", "wan-2.7-edit")
+WAN_VIDEOS = (WAN, I2V, "happywan-prime-pro-uncensored")
+REF2VA = "minimax-h3-ref2va"
+SWAP = "minimax-h3-character-swap"
+PINK = "pinkcherry-1.8"
+IMAGE_URI = "data:image/png;base64,AA=="
+VIDEO_URI = "data:video/mp4;base64,AA=="
+
+
+class CatalogFixtures(unittest.TestCase):
+    def setUp(self):
+        self.transport = simulation.SyntheticTransport(None)
+        self.entries = {}
+        for kind in ("image", "video"):
+            reply = self.transport.request(Request("GET", ORIGIN, f"/models?kind={kind}"), timeout=15)
+            self.assertEqual(reply.status, 200)
+            self.entries.update((entry["id"], entry) for entry in reply.data["data"])
+
+    def assert_schema_cases(self, model, valid, invalid):
+        schema = self.transport.maps[model].schema
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for override in valid:
+            body = {"prompt": "synthetic", **override}
+            with self.subTest(model=model, body=body):
+                self.assertTrue(validator.is_valid(body), list(validator.iter_errors(body)))
+        for override in invalid:
+            body = {"prompt": "synthetic", **override}
+            with self.subTest(model=model, body=body):
+                self.assertFalse(validator.is_valid(body))
+
+    def test_provider_only_fields_are_optional_and_not_in_local_maps(self):
+        self.assertCountEqual(self.entries, (KREA, QWEN_CATALOG, *EDITS, *WAN_VIDEOS, REF2VA, SWAP, PINK))
+        for model, entry in self.entries.items():
+            with self.subTest(model=model):
+                self.assertNotIn("input_schema", entry)
+                self.assertEqual(self.transport.maps[model].tariff_source, "synthetic")
+                provider = entry["xfield"]["input_schema"]
+                local = self.transport.maps[model].schema
+                Draft202012Validator.check_schema(provider)
+                extra = {"webhook_url"} | ({"character", "characters", "loras"} if model in (KREA, PINK) else set())
+                self.assertEqual(provider["properties"].keys() - local["properties"].keys(), extra)
+                self.assertEqual(local["properties"].keys() - provider["properties"].keys(), set())
+                self.assertEqual(provider["required"], local["required"])
+                self.assertTrue(extra.isdisjoint(provider["required"]))
+                self.assertTrue(extra.isdisjoint(local["properties"]))
+                if "loras" not in extra:
+                    continue
+                validator = Draft202012Validator(provider)
+                body = {"prompt": "synthetic", "loras": [{"path": "fixture", "scale": 0},
+                                                         {"path": "fixture", "scale": 2}]}
+                self.assertTrue(validator.is_valid(body))
+                for loras in ([{"scale": 1}], [{"path": "fixture", "scale": -0.1}],
+                              [{"path": "fixture", "scale": 2.1}], body["loras"] * 2):
+                    self.assertFalse(validator.is_valid(dict(body, loras=loras)))
+
+    def test_native_catalog_prices_are_top_level_and_follow_transport_maps(self):
+        zero_components = dict(prompt="0", completion="0", image="0", image_output="0", video_output="0")
+        for model, entry in self.entries.items():
+            with self.subTest(model=model):
+                self.assertEqual(set(entry["xfield"]), {"input_schema"})
+                mapping = self.transport.maps[model]
+                expected = dict(zero_components, request=dict(mapping.rates).get("", "0.405"))
+                if model in WAN_VIDEOS:
+                    expected["video_second"] = dict(mapping.rates)
+                self.assertEqual(entry.get("pricing"), expected)
+
+        for model, rates, expected in ((KREA, (("", "0.11"),), dict(request="0.11")),
+            (WAN, (("720p", "0.083"),), dict(request="0.415", video_second={"720p": "0.083"}))):
+            mapping = self.transport.maps[model] = replace(self.transport.maps[model], rates=rates)
+            reply = self.transport.request(Request("GET", ORIGIN, f"/models?kind={mapping.kind}"), timeout=15)
+            updated = next(entry for entry in reply.data["data"] if entry["id"] == model)
+            self.assertEqual(updated.get("pricing"), zero_components | expected)
+
+    def test_image_size_presets_and_provider_only_open_dimensions(self):
+        presets = ["square", "portrait", "landscape", "wide", "square_hd", "portrait_4_3", "portrait_16_9",
+                   "landscape_4_3", "landscape_16_9"]
+        for model in (KREA, QWEN_CATALOG):
+            with self.subTest(model=model):
+                local = self.transport.maps[model].schema["properties"]["image_size"]
+                provider = self.entries[model]["xfield"]["input_schema"]["properties"]["image_size"]
+                dims = dict(width=960, height=512, unexpected=1)
+                self.assertIn("anyOf", local)
+                self.assertIn("anyOf", provider)
+                self.assertEqual(provider["anyOf"][0]["enum"], presets)
+                self.assertNotIn("additionalProperties", provider["anyOf"][1])
+                self.assertIs(local["anyOf"][1]["additionalProperties"], False)
+                self.assertEqual((local["default"], provider["default"]), ("square", "square"))
+                self.assertTrue(Draft202012Validator(provider).is_valid(dims))
+                self.assertFalse(Draft202012Validator(local).is_valid(dims))
+
+        edit_presets = ["square", "portrait", "landscape", "portrait_4_3", "landscape_4_3", "tall", "wide", "ultrawide"]
+        for model in EDITS:
+            size = self.entries[model]["xfield"]["input_schema"]["properties"]["image_size"]
+            validator = Draft202012Validator(size)
+            for preset in (*edit_presets, *(name + "_2k" for name in edit_presets)):
+                with self.subTest(model=model, preset=preset):
+                    self.assertTrue(validator.is_valid(preset))
+
+    def test_image_maps_enforce_reference_and_parameter_bounds(self):
+        self.assert_schema_cases(KREA, [{}, dict(num_inference_steps=4, guidance_scale=0, realism_strength=0),
+            dict(num_inference_steps=20, guidance_scale=10, realism_strength=2, image_size="landscape", seed=0, num_images=1)],
+            [dict(steps=4), dict(num_inference_steps=3), dict(num_inference_steps=21), dict(guidance_scale=-1),
+             dict(guidance_scale=11), dict(realism_strength=-1), dict(realism_strength=3), dict(num_images=2)])
+        refs = {"image_urls": [IMAGE_URI]}
+        self.assert_schema_cases(QWEN_CATALOG,
+            [refs, dict(image_urls=[IMAGE_URI] * 3, guidance_scale=3.5, lora_scale=1, negative_prompt="synthetic",
+                        image_size=dict(width=960, height=512), num_inference_steps=37, seed=1, num_images=1)],
+            [{}, dict(image_urls=[]), dict(image_urls=[IMAGE_URI] * 4), dict(refs, steps=37), dict(refs, num_images=2)])
+        for model in EDITS:
+            self.assert_schema_cases(model, [refs, dict(image_urls=[IMAGE_URI] * 9, image_size="portrait", seed=1, num_images=2)],
+                                     [{}, dict(image_urls=[]), dict(image_urls=[IMAGE_URI] * 10), dict(refs, num_images=0)])
+
+    def test_wan_video_maps_use_resolution_instead_of_orientation(self):
+        resolutions = {base + suffix for base in ("480p", "720p", "1080p") for suffix in ("", "_portrait", "_square")}
+        for model in WAN_VIDEOS:
+            refs = {"image_url": IMAGE_URI} if model == I2V else {"image_urls": [IMAGE_URI] * 9}
+            wrong_refs = {"image_urls": [IMAGE_URI]} if model == I2V else {"image_urls": [IMAGE_URI] * 10}
+            mapping = self.transport.maps[model]
+            self.assertEqual((mapping.ref_min, mapping.ref_max), (1, 1 if model == I2V else 9))
+            properties = mapping.schema["properties"]
+            self.assertCountEqual(properties["resolution"]["enum"], resolutions)
+            self.assertEqual(properties["resolution"]["default"], "480p")
+            self.assertEqual(properties["duration"], dict(type="number", minimum=2, maximum=15, default=5))
+            rates = self.entries[model]["pricing"]["video_second"]
+            self.assertEqual(rates, dict(mapping.rates))
+            self.assertEqual(rates.keys(), resolutions)
+            self.assertEqual((rates["480p"], rates["720p"]), ("0.037", "0.081"))
+            self.assert_schema_cases(model, [dict(refs, duration=2), dict(refs, duration=2.5),
+                *(dict(refs, duration=15, audio=True, seed=2, num_images=1, resolution=r) for r in sorted(resolutions))],
+                [{}, wrong_refs, dict(refs, duration=1), dict(refs, duration=16), dict(refs, orientation="portrait"),
+                 dict(refs, resolution="720p-portrait"), dict(refs, audio="yes")])
+
+    def test_h3_and_pink_video_shapes_and_boundaries(self):
+        refs = {"image_urls": [IMAGE_URI]}
+        swap = dict(refs, video_url=VIDEO_URI)
+        for model, suffix in ((REF2VA, ["portrait", "square"]), (SWAP, ["portrait"]), (PINK, ["sample"])):
+            with self.subTest(model=model):
+                values = self.transport.maps[model].schema["properties"]["resolution"]
+                self.assertEqual(values["enum"], ["draft", "standard", "native", *suffix])
+                self.assertIn(values["default"], values["enum"])
+        coordinate = dict(type="number", minimum=0, maximum=1)
+        point = dict(anyOf=[dict(type="array", minItems=2, maxItems=2, prefixItems=[coordinate, coordinate],
+                                items=False), dict(type="null")], default=None)
+        self.assertEqual(self.transport.maps[SWAP].schema["properties"]["subject_point"], point)
+        self.assertEqual(self.entries[SWAP]["xfield"]["input_schema"]["properties"]["subject_point"], point)
+        self.assert_schema_cases(REF2VA, [dict(refs, duration=5), dict(image_urls=[IMAGE_URI] * 9, duration=15)],
+                                 [{}, dict(refs, duration=4), dict(refs, duration=16), dict(image_urls=[IMAGE_URI] * 10)])
+        self.assert_schema_cases(SWAP, [dict(swap, duration=4, subject_point=None),
+            dict(swap, image_urls=[IMAGE_URI] * 3, duration=30, detect_at=0.5, subject=0, subject_point=[0.5, 0.5],
+                 match_source=True, swap_strength=0.5, turbo=True, num_inference_steps=12)],
+            [refs, dict(video_url=VIDEO_URI), dict(swap, image_urls=[IMAGE_URI] * 4), dict(swap, duration=3),
+             dict(swap, duration=31), dict(swap, subject_point=[0.5]), dict(swap, subject_point=[0, 0, 0]),
+             dict(swap, subject_point=[0, 1.1]), dict(swap, turbo="yes")])
+        self.assert_schema_cases(PINK, [dict(duration=2),
+            dict(duration=15, image_url=IMAGE_URI, negative_prompt="synthetic", negative_audio_prompt="synthetic")],
+            [dict(duration=1), dict(duration=16), dict(image_url="https://fixture.invalid/image"),
+             dict(image_urls=[IMAGE_URI]), dict(negative_audio_prompt=2)])
 
 
 class StdioNegotiation(unittest.TestCase):
@@ -205,6 +366,60 @@ class Stdio(unittest.TestCase):
         for state in ("IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
             response = await self.call(client, "status", job_id=job["job_id"])
             self.assertEqual(response["state"], state, response)
+
+    def test_stdio_keeps_catalog_only_parameters_out_of_prepare(self):
+        async def scenario():
+            async with self.client("refuse") as mcp:
+                for model, operation, valid, banned in (
+                    (KREA, "image.generate", {"num_inference_steps": 20}, {"steps": 20}),
+                    (PINK, "video.generate", {"duration": 2}, {"duration": 1}),
+                ):
+                    with self.subTest(model=model):
+                        extra = {"webhook_url": "https://fixture.invalid/hook", "character": "example",
+                                 "characters": ["example"], "loras": [{"path": "example", "scale": 1}]}
+                        described = await self.call(mcp, "describe_model", model_id=model)
+                        self.assertTrue(described["available"], described)
+                        self.assertTrue(extra.keys().isdisjoint(described["input_schema"]["properties"]))
+                        self.assertTrue(extra.keys() <= set(described["unsupported_fields"]))
+                        plan = await self.prepare(mcp, model, operation=operation, parameters=valid)
+                        self.assertEqual(plan["state"], "PREPARED", plan)
+                        for name, value in (extra | banned).items():
+                            rejected = await self.prepare(mcp, model, operation=operation, parameters={name: value})
+                            self.assertEqual(rejected["state"], "INVALID_INPUT", rejected)
+            self.assertEqual(self.transport.count("POST"), 0)
+
+        run_stdio(scenario)
+
+    def test_stdio_prices_portrait_resolution_and_requires_i2v_first_frame(self):
+        async def scenario():
+            async with self.client("refuse") as mcp:
+                params = dict(resolution="720p_portrait", duration=5)
+                accepted = await self.prepare(mcp, I2V, references=["red.png"], parameters=params)
+                self.assertEqual(accepted["state"], "PREPARED", accepted)
+                self.assertEqual((accepted["settings"]["resolution"], accepted["price"]["rate"], accepted["amount"]),
+                                 ("720p_portrait", "0.081", "0.41"))
+                missing = await self.prepare(mcp, I2V, parameters=params)
+                self.assertEqual(missing["state"], "INVALID_INPUT", missing)
+                obsolete = await self.prepare(mcp, I2V, references=["red.png"], parameters=dict(params, orientation="portrait"))
+                self.assertEqual(obsolete["state"], "INVALID_INPUT", obsolete)
+            self.assertEqual(self.transport.count("POST"), 0)
+
+        run_stdio(scenario)
+
+    def test_stdio_accepts_at_most_nine_names_and_rejects_media_parameters(self):
+        async def scenario():
+            async with self.client() as mcp:
+                prepare = next(tool for tool in (await mcp.list_tools()).tools if tool.name == "prepare")
+                self.assertEqual(prepare.input_schema["properties"]["references"],
+                                 dict(type="array", maxItems=9, items=dict(type="string", minLength=1, maxLength=512)))
+                self.assertEqual((await self.prepare(mcp, WAN, references=["red.png"] * 9))["state"], "PREPARED")
+                self.assertEqual((await self.prepare(mcp, WAN, references=["red.png"] * 10))["state"], "INVALID_INPUT")
+                for field in ("video_url", "image_url", "image_urls"):
+                    reply = await self.prepare(mcp, WAN, references=["red.png"], parameters={field: "https://x.invalid"})
+                    self.assertEqual(reply["state"], "INVALID_INPUT")
+            self.assertEqual(self.transport.count("POST"), 0)
+
+        run_stdio(scenario)
 
     def test_real_launcher_denies_live_and_other_provider_before_stdio(self):
         for args, code in ((["--mode", "live"], "LIVE_DISABLED"),
