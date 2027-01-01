@@ -303,6 +303,7 @@ class Service:
                 self.plans[plan.plan_id] = plan
             return ok("PREPARED", plan_id=plan.plan_id, fingerprint=plan.fingerprint, request_sha256=body_hash,
                       operation_key=op_key, schema_sha256=schema_hash, expires_at=plan.expires_at, amount=amount,
+                      wait_seconds=policy.wait,
                       currency=currency, ceiling=ceiling, settings={**deepcopy(settings), "seed": normalized["seed"]},
                       price=deepcopy(plan.price), model_id=model_id, operation=operation, reference_count=len(references))
 

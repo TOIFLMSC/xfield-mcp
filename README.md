@@ -63,8 +63,24 @@ The manual check is optional and never grants consent. For each new plan, `prepa
 ```
 
 4. Check the model, prompt, parameters and estimate. Choose **Отклонить** to exercise rejection, or **Разрешить** for one simulated submission. A plan expires after five minutes. Changes to the limits invalidate prior plans.
-5. Have the original client check `list_jobs` with the returned `plan_id`. It may wait for up to 15,000 ms using `wait_ms`. After confirmation, call `submit` once with the same `plan_id`. Some clients require another message after approval.
+5. Keep the original client running. Check `list_jobs` with the returned `plan_id` and `wait_ms` up to 15,000. While `review.state` is `CONSENT_REQUIRED`, wait again. Only `CONFIRMED` permits the client to call `submit` once with that plan ID and fingerprint. No chat message is needed.
 6. Use `status` with the returned `job_id`, respecting the polling delay. Call `fetch` on completion. To request cancellation use `cancel` once and check `status` again. The simulator returns synthetic media regardless of the prompt. Stopping the process discards its temporary session.
+
+### One approval with the Python SDK
+
+Instead of calling `prepare` yourself, pass its arguments to the [client helper](xfield_mcp/client.py) in an initialized MCP `ClientSession` connected to Manual:
+
+```python
+from xfield_mcp.client import run_job
+
+reply = await run_job(session, request)
+```
+
+Keep the session open. The helper prepares one plan, waits for the owner in Manual, submits the approved version and fetches the completed file. A changed price requires a new decision in Manual. `FETCHED` means the file is available in `outputs`. If the session breaks or the outcome is uncertain, inspect the journal before doing anything else. Never restart `run_job` to recover a download: use `fetch` with the existing job ID.
+
+`prepare` reports the project's read-only `wait_seconds`. The helper applies this limit separately to checking status and retrieving the file. If time runs out or the next retry would exceed the limit, `WAIT_TIMEOUT` stops the client, not the job. Respect `retry_at` when present, then resume `status` or `fetch` using the returned `job_id`.
+
+The server does not start work on behalf of a disconnected client. Other clients must implement the same steps to continue automatically.
 
 ## Reviewing a job
 
@@ -100,4 +116,4 @@ Run from the checkout after installation. These suites create temporary fixtures
 
 The first suite installs a Python audit hook before site packages, blocks Python sockets and DNS, and tests real MCP SDK stdio, job recovery, filesystem checks and concurrent reservations. Windows may skip the file symlink case without the required privilege. Junction and hard link checks require a writable NTFS temporary directory. The second suite permits only local HTTP to `127.0.0.1` and denies DNS in its test guard. The third checks the local Manual channel. These checks do not validate a live account or the network behavior of native libraries.
 
-For the optional browser check, run `.\.venv\Scripts\python.exe -B -X utf8 -m tests.manual_acceptance --chrome "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"`. This uses a disposable Chrome profile, a simulated provider and a test controller in place of the tray menu. It does not test automatic continuation by an MCP client.
+For the optional browser check, run `.\.venv\Scripts\python.exe -B -X utf8 -m tests.manual_acceptance --chrome "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"`. This uses a disposable Chrome profile, a simulated provider and a test controller in place of the tray menu. It checks the Python client's automatic continuation after approval, refusal without submission and a lost submission response without replay.
