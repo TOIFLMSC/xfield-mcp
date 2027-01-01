@@ -10,17 +10,26 @@ from xfield_mcp.stdio_loop import run_stdio
 
 async def child():
     from xfield_mcp import simulation
+    from xfield_mcp.adapter import Reply
     from xfield_mcp.server import serve
 
     root, behavior = sys.argv[1:]
     now = 1800000000.0
-    app, transport, consent = simulation.open_session(Path(root), now=lambda: now)
+    status_delay = {"status-delay": 3, "status-long-delay": 86_400, "status-short-wait": 300}.get(behavior)
+    fetch_delay = {"fetch-retry": 3, "fetch-short-wait": 300}.get(behavior)
+    short_wait = behavior in ("status-short-wait", "fetch-short-wait")
+    clock = time.time if status_delay or fetch_delay else lambda: now
+    app, transport, consent = simulation.open_session(Path(root), now=clock)
+    if short_wait:
+        app.journal.save_policy(replace(app.journal.policy(), wait=10))
+    if behavior == "unknown-submit":
+        transport.timeout_after_post = True
     if behavior == "damaged-profile":
         from unittest.mock import Mock
         from xfield_mcp.common import Fault
         app.adapter.connection = Mock()
         app.adapter.connection.contract.side_effect = Fault("UNVERIFIED_PROFILE")
-    if behavior in ("crash", "hold", "crash-status"):
+    if behavior in ("crash", "hold", "crash-status") or status_delay:
         original = transport.request
 
         def dispatch(request, **kwargs):
@@ -33,6 +42,8 @@ async def child():
                     time.sleep(0.02)
                 os._exit(48)
             if behavior != "crash-status" and request.method == "POST":
+                if status_delay:
+                    return replace(result, retry_after=status_delay)
                 if behavior == "crash":
                     os._exit(47)
                 release, deadline = Path(root, "state", "release-submit"), time.monotonic() + 5
@@ -55,11 +66,19 @@ async def child():
         if name == "submit" and behavior == "late":
             consent.review(args.get("plan_id"), lambda _: True)
         result = app.call(name, args)
+        if fetch_delay and result["state"] == "ACCEPTED":
+            transport.replies["GET", f"/requests/{result['request_id']}"] = Reply(429, {}, retry_after=fetch_delay)
         if result["state"] == "PREPARED" and behavior not in ("late", "refuse"):
             consent.review(result["plan_id"], lambda _: True)
-            if behavior == "reprice":
+            if behavior == "revoke":
+                app.revoke_waiting(result["plan_id"])
+            if behavior == "expire":
+                now = result["expires_at"]
+            if behavior in ("reprice", "reprice-denied"):
                 model = result["model_id"]
                 transport.maps[model] = replace(transport.maps[model], rates=(("", "0.11"),))
+        if behavior == "reprice-denied" and result["state"] == "PRICE_CHANGED":
+            consent.review(result["plan_id"], lambda _: False)
         review = result.get("review", {})
         if behavior == "reprice" and review.get("state") == "CONSENT_REQUIRED" and "previous_amount" in review:
             # This action stands in for the owner after the client has checked the updated plan.

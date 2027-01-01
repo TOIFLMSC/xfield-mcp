@@ -193,8 +193,11 @@ class _DispatchTimeout(TimeoutError):
 
 
 class _DeadlineConnection(http.client.HTTPConnection):
+    # _connect handles TLS; the HTTP writer still needs the HTTPS default for Host.
+    default_port = http.client.HTTPS_PORT
+
     def __init__(self, host, before_first_write, post_guard):
-        super().__init__(host, 443)
+        super().__init__(host, self.default_port)
         self.before_first_write = before_first_write
         self.post_guard = post_guard
 

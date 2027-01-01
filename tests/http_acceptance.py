@@ -95,7 +95,7 @@ class TLSRoutes(unittest.TestCase):
                                         break
                                     wire.extend(data)
                                 if b"\r\n\r\n" in wire:
-                                    stream.sendall(reply)
+                                    stream.sendall(reply(bytes(wire)) if callable(reply) else reply)
                         except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError):
                             pass  # The client closes the fixture connection on TLS/peer rejection.
                     return bytes(wire)
@@ -137,9 +137,35 @@ class TLSRoutes(unittest.TestCase):
             self.assertEqual((response.status, response.data), (200, {}))
             wire = incoming.result(3)
             self.assertTrue(wire.startswith(b"GET /api/v1/models?kind=image HTTP/1.1\r\n"))
+            self.assertIn(f"\r\nHost: {urlsplit(ORIGIN).hostname}\r\n".encode(), wire)
             self.assertIn(f"\r\nAuthorization: Bearer {KEY}\r\n".encode(), wire)
             self.assertEqual(attempts, [self.endpoint])
             dns.assert_called_once_with(urlsplit(ORIGIN).hostname, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+
+    def test_signed_delivery_uses_host_without_default_https_port(self):
+        target = "/image/sample%2Ffile?ticket=a%2Bb%2fc&part=2&part=1"
+        request_line = f"GET {target} HTTP/1.1".encode("ascii")
+        host_header = f"Host: {HOST}".encode("ascii")
+
+        def signed_reply(wire):
+            lines = wire.split(b"\r\n")
+            hosts = [line for line in lines[1:] if line.lower().startswith(b"host:")]
+            if lines[0] == request_line and hosts == [host_header]:
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata"
+            return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+
+        for port in ("", ":443"):
+            with self.subTest(port=port), self.tls_route(reply=signed_reply) as (incoming, names, attempts, dns):
+                client = HTTPTransport(lambda: self.fail("delivery must not read the key"))
+                adapter = Adapter(client, {}, (), {HOST}, time.time)
+                with closing(adapter.download(f"https://{HOST}{port}{target}", timeout=self.tls_timeout)) as response:
+                    wire = incoming.result(3)
+                    self.assertEqual(response.status, 200, f"Request: {wire.splitlines()[:2]!r}")
+                    self.assertEqual(b"".join(response.chunks), b"data")
+                self.assertNotIn(b"authorization:", wire.lower())
+                self.assertFalse(client.api_responded)
+                self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
+                dns.assert_called_once_with(HOST, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
 
     def test_delivery_does_not_authorize_or_follow_redirect_over_fake_ip(self):
         redirect = b"HTTP/1.1 302 Found\r\nLocation: https://outside.invalid/file\r\nContent-Length: 0\r\n\r\n"
@@ -166,7 +192,7 @@ class TLSRoutes(unittest.TestCase):
                 self.assertEqual(response.status, 302)
             wire = incoming.result(3)
             self.assertTrue(wire.startswith(b"GET /image/sample?ticket=fixture HTTP/1.1\r\n"))
-            self.assertIn(f"\r\nHost: {HOST}:443\r\n".encode(), wire)
+            self.assertIn(f"\r\nHost: {HOST}\r\n".encode(), wire)
             self.assertNotIn(b"authorization:", wire.lower())
             self.assertEqual((names, attempts), ([HOST], [self.endpoint]))
             dns.assert_called_once_with(HOST, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)

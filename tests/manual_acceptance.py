@@ -724,6 +724,43 @@ def catalog_scenario(port, screens):
         until(lambda: tab.eval("document.querySelector('#catalog-check')?.checkVisibility() && !el('catalog-results').textContent"))
 
 
+async def client_scenario(root, port):
+    from xfield_mcp.client import run_job
+
+    root.mkdir()
+    simulation.initialize(root, policy=TEST_POLICY)
+    provider = simulation.SyntheticTransport(root / "state" / "provider.sqlite3")
+    async with session(root, "agent") as (client, control, _):
+        with closing(ChromeTab(port, open_from_tray(control))) as tab:
+            connected(tab)
+            for prompt, button, expected, posts in (
+                ("Отказ", "deny", "NOT_PENDING", 0),
+                ("Один результат", "allow", "FETCHED", 1),
+                ("Неизвестный исход", "allow", "UNKNOWN_SUBMISSION", 2),
+            ):
+                request = dict(model_id=KREA, operation="image.generate", prompt=prompt, parameters={}, references=[])
+                before = provider.count("POST")
+
+                def decide():
+                    until(lambda: tab.click("#plans button"))
+                    until(lambda: tab.eval(f"!pending && el('review').innerText.includes({json.dumps(prompt)}) && "
+                                           f"el('{button}') && !el('{button}').disabled"))
+                    assert provider.count("POST") == before
+                    tab.pointer_click(button)
+
+                with anyio.fail_after(30):
+                    async with anyio.create_task_group() as tasks:
+                        tasks.start_soon(anyio.to_thread.run_sync, decide)
+                        reply = await run_job(client, request)
+                assert reply["state"] == expected, reply["state"]
+                assert provider.count("POST") == posts
+                if expected == "FETCHED":
+                    with Image.open(root / "outputs" / reply["result"]["name"]) as image:
+                        image.verify()
+                until(lambda: tab.eval("!el('plans').children.length"))
+            assert provider.billings() == 1 and len(list((root / "outputs").iterdir())) == 1
+
+
 async def scenario(root, port, screens):
     transport = simulation.SyntheticTransport(root / "state" / "provider.sqlite3")
 
@@ -1834,6 +1871,7 @@ def main():
                                     await_promise=True), "Inactive Amp adapter contract failed"
                 connection_scenario(port, root, args.screens)
                 catalog_scenario(port, args.screens)
+                run_stdio(lambda: client_scenario(root / "single-approval", port))
                 run_stdio(lambda: scenario(project, port, args.screens))
             finally:
                 if chrome.poll() is None and port:

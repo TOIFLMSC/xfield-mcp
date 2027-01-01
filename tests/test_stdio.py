@@ -367,6 +367,89 @@ class Stdio(unittest.TestCase):
             response = await self.call(client, "status", job_id=job["job_id"])
             self.assertEqual(response["state"], state, response)
 
+    async def run_client_job(self, behavior, *, timeout=40):
+        from xfield_mcp.client import run_job
+
+        async with self.client(behavior) as mcp:
+            request = dict(model_id=KREA, operation="image.generate", prompt=f"synthetic {behavior}",
+                           parameters={}, references=[])
+            with anyio.fail_after(timeout):
+                return await run_job(mcp, request)
+
+    async def assert_completed_run(self, result, amount):
+        self.assertEqual(result["state"], "FETCHED", result)
+        self.assertEqual((self.transport.count("POST"), self.transport.billings()), (1, 1))
+        async with self.client() as mcp:
+            job, = (await self.call(mcp, "list_jobs"))["jobs"]
+        self.assertEqual((job["job_id"], job["state"], job["model_id"], job["amount"]),
+                         (result["job_id"], "COMPLETED", KREA, amount))
+
+    def test_run_job_fetches_after_status_delay(self):
+        async def scenario():
+            await self.assert_completed_run(await self.run_client_job("status-delay"), "0.10")
+
+        run_stdio(scenario)
+
+    def test_run_job_retries_temporary_fetch_failure_without_another_post(self):
+        async def scenario():
+            await self.assert_completed_run(await self.run_client_job("fetch-retry"), "0.10")
+
+        run_stdio(scenario)
+
+    def test_run_job_returns_status_when_retry_is_beyond_deadline(self):
+        async def scenario():
+            result = await self.run_client_job("status-long-delay", timeout=8)
+            self.assertEqual((result["state"], result["stage"]), ("WAIT_TIMEOUT", "status"), result)
+            self.assertIn("retry_at", result)
+            self.assertEqual((self.transport.count("POST"), self.transport.billings()), (1, 0))
+            async with self.client() as mcp:
+                job, = (await self.call(mcp, "list_jobs"))["jobs"]
+            self.assertEqual((job["job_id"], job["state"]), (result["job_id"], "ACCEPTED"))
+
+        run_stdio(scenario)
+
+    def test_run_job_uses_short_profile_wait_for_both_reads(self):
+        async def scenario():
+            for stage, count, billed in (("status", 1, 0), ("fetch", 2, 1)):
+                with self.subTest(stage=stage):
+                    result = await self.run_client_job(f"{stage}-short-wait", timeout=8)
+                    self.assertEqual((result["state"], result["stage"]), ("WAIT_TIMEOUT", stage), result)
+                    self.assertIn("job_id", result)
+                    self.assertIn("retry_at", result)
+                    self.assertEqual((self.transport.count("POST"), self.transport.billings()), (count, billed))
+
+        run_stdio(scenario)
+
+    def test_run_job_reprices_only_after_new_confirmation(self):
+        async def scenario():
+            denied = await self.run_client_job("reprice-denied")
+            self.assertEqual(denied["state"], "NOT_PENDING", denied)
+            self.assertEqual((self.transport.count("POST"), self.transport.billings()), (0, 0))
+            await self.assert_completed_run(await self.run_client_job("reprice"), "0.11")
+
+        run_stdio(scenario)
+
+    def test_run_job_stops_when_approval_is_revoked_or_expires(self):
+        async def scenario():
+            for behavior, expected in (("revoke", "CONSENT_REVOKED"), ("expire", "PLAN_EXPIRED")):
+                with self.subTest(behavior=behavior):
+                    result = await self.run_client_job(behavior)
+                    self.assertEqual(result["state"], expected, result)
+                    self.assertEqual((self.transport.count("POST"), self.transport.billings()), (0, 0))
+
+        run_stdio(scenario)
+
+    def test_run_job_does_not_retry_uncertain_submit(self):
+        async def scenario():
+            for count, behavior in enumerate(("unknown-submit", "crash"), 1):
+                with self.subTest(behavior=behavior):
+                    result = await self.run_client_job(behavior)
+                    self.assertEqual(result["state"], "UNKNOWN_SUBMISSION", result)
+                    # The simulator bills on completion, not on receipt of a POST.
+                    self.assertEqual((self.transport.count("POST"), self.transport.billings()), (count, 0))
+
+        run_stdio(scenario)
+
     def test_stdio_exposes_profile_recovery_without_available_slots(self):
         async def scenario():
             async with self.client("damaged-profile") as mcp:
