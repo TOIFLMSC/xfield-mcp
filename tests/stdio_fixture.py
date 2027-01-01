@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from xfield_mcp.stdio_loop import run_stdio
@@ -14,6 +15,11 @@ async def child():
     root, behavior = sys.argv[1:]
     now = 1800000000.0
     app, transport, consent = simulation.open_session(Path(root), now=lambda: now)
+    if behavior == "damaged-profile":
+        from unittest.mock import Mock
+        from xfield_mcp.common import Fault
+        app.adapter.connection = Mock()
+        app.adapter.connection.contract.side_effect = Fault("UNVERIFIED_PROFILE")
     if behavior in ("crash", "hold", "crash-status"):
         original = transport.request
 
@@ -51,6 +57,13 @@ async def child():
         result = app.call(name, args)
         if result["state"] == "PREPARED" and behavior not in ("late", "refuse"):
             consent.review(result["plan_id"], lambda _: True)
+            if behavior == "reprice":
+                model = result["model_id"]
+                transport.maps[model] = replace(transport.maps[model], rates=(("", "0.11"),))
+        review = result.get("review", {})
+        if behavior == "reprice" and review.get("state") == "CONSENT_REQUIRED" and "previous_amount" in review:
+            # This action stands in for the owner after the client has checked the updated plan.
+            consent.review(review["plan_id"], lambda _: True)
         return result
 
     try:

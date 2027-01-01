@@ -74,10 +74,11 @@ class ChromeTab:
             self.call("Page.navigate", url=url)
 
     def key(self, key):
-        code = {"Enter": 13, "Escape": 27, "Tab": 9, "ArrowRight": 39}[key]
-        self.call("Input.dispatchKeyEvent", type="keyDown" if key == "Enter" else "rawKeyDown", key=key, code=key,
-                  windowsVirtualKeyCode=code, **({"text": "\r"} if key == "Enter" else {}))
-        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=key, windowsVirtualKeyCode=code)
+        code = {"Enter": 13, "Escape": 27, "Tab": 9, "ArrowRight": 39, " ": 32}[key]
+        key_code = "Space" if key == " " else key
+        self.call("Input.dispatchKeyEvent", type="keyDown" if key in ("Enter", " ") else "rawKeyDown", key=key, code=key_code,
+                  windowsVirtualKeyCode=code, **({"text": "\r" if key == "Enter" else " "} if key in ("Enter", " ") else {}))
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=key_code, windowsVirtualKeyCode=code)
 
     def close(self):
         self.file.close()
@@ -232,6 +233,200 @@ def assert_plan_badge(tab, plan_id, expected):
 def reread_queue(tab):
     until(lambda: tab.eval("!pending && send({type:'view'})"))
     until(lambda: tab.eval("!pending && !el('read-status').textContent"))
+
+
+def live_panel_contract(port, screens):
+    """Exercise the new live browser contract with synthetic frames, no live backend."""
+    from xfield_mcp.panel import Panel
+
+    with Panel(None, catalog_mode="simulate") as instance, closing(ChromeTab(port, instance.open_url())) as tab:
+        until(lambda: tab.eval("document.querySelector('#catalog-only')?.checkVisibility() && !pending"))
+        tab.eval(f"""{{
+            const deadline = Date.now() / 1000 + 1800;
+            window.contract = {{frames:[], revision:'one', modelVersion:1, enabled:['image-on'], amount:'0.10',
+                connection:()=>({{state:contract.revision === 'three' ? 'empty' : 'saved', key_version:contract.revision,
+                    revision:`${{contract.revision}}-${{contract.modelVersion}}`}})}};
+            window.syntheticSend = raw => {{
+                const m = JSON.parse(raw), c = contract;
+                c.frames.push(m.type === 'save_key' ? {{type:m.type, revision:m.revision}} : m);
+                const plan = {{plan_id:'plan', amount:c.amount, currency:'USD', expires_at:deadline,
+                    model_id:'synthetic', operation:'image.generate'}};
+                const connection = c.connection();
+                let reply;
+                if (m.type === 'view') reply = {{type:'view', mode:'live',
+                    model_action:`model-${{c.revision}}-${{c.modelVersion}}`, enabled_models:c.enabled, connection,
+                    profile_error:c.unverified ? 'UNVERIFIED_PROFILE' : undefined,
+                    plans:[plan], waiting:[], jobs:[], effective_slots:1,
+                    policy:{{...{json.dumps(asdict(TEST_POLICY))}, enabled:c.revision === 'one', revision:`${{c.revision}}-${{c.modelVersion}}`}},
+                    policy_action:'limits', budget:{{daily:1000, available:1000, active:0, fact:0, estimate:0, reserved:0, uncertain:0, currency:'USD'}}}};
+                else if (m.type === 'review') reply = {{type:'review', ...plan, action:'decision-' + c.amount,
+                    available:1000, ceiling:'987.65', body:{{prompt:'Синтетика'}}, references:[], count:1, blocked:null,
+                    price:{{expires_at:deadline, rate:c.amount, quantity:1, unit:'request', source:'fixture'}}}};
+                else if (m.type === 'catalog' || m.type === 'catalog_status') {{
+                    if (m.type === 'catalog') reply = {{type:'catalog', state:'pending'}};
+                    else if (c.catalogError) reply = {{type:'catalog', state:'error'}};
+                    else reply = {{type:'catalog', state:'ready', api_responded:true, catalogs:[
+                        {{kind:'image', state:'ok', models:[
+                            {{id:'image-on', state:'match', selectable:true, enabled:true,
+                                price:{{rates:{{'':'0.18'}},currency:'USD',unit:'request'}}}},
+                            {{id:'image-not-mapped', state:'unmapped', selectable:false, enabled:false}}]}},
+                        {{kind:'video', state:'ok', models:[{{id:'video-off', state:'match', selectable:true, enabled:false,
+                            price:{{rates:{{'720p':'0.04','1080p':'0.07'}},currency:'USD',unit:'second'}},
+                            schema:{{properties:{{resolution:{{enum:['720p','1080p']}},duration:{{type:'integer', minimum:5, maximum:10}}}}}}}}]}}
+                    ]}};
+                }}
+                else if (m.type === 'save_key' || m.type === 'delete_key') {{
+                    if (m.revision !== connection.revision) throw Error('Stale mutation revision');
+                    c.revision = m.type === 'save_key' ? (c.revision === 'three' ? 'four' : 'two') : 'three';
+                    if (c.dropKey) {{ socket.close(); return; }}
+                    reply = {{type:'connection', state:m.type === 'save_key' ? 'saved' : 'deleted',
+                        connection:c.connection()}};
+                }} else if (m.type === 'set_model') {{
+                    if (m.action !== `model-${{c.revision}}-${{c.modelVersion}}` || c.failModel) {{
+                        reply = {{type:'error', state:'STALE_ACTION'}};
+                    }} else {{
+                        c.enabled = m.enabled ? [...c.enabled, m.model_id] : c.enabled.filter(id=>id!==m.model_id);
+                        c.modelVersion++;
+                        if (c.dropModel) {{ socket.close(); return; }}
+                        reply = {{type:'receipt', state:'MODEL_UPDATED'}};
+                    }}
+                }}
+                const channel = socket;
+                const deliver = () => channel.onmessage({{data:JSON.stringify(reply)}});
+                if (m.type === 'set_model' && c.holdModel) c.releaseModel = deliver;
+                else setTimeout(deliver, 0);
+            }};
+            socket.send = syntheticSend;
+        }}""")
+        until(lambda: tab.eval("!pending && send({type:'view'})"))
+        connected(tab)
+        assert tab.click("#settings-open", local=True)
+        nodes = tab.call("Accessibility.getFullAXTree")["nodes"]
+        assert any(not n["ignored"] and n.get("name", {}).get("value") == "Дневной бюджет" and
+                   "USD" in n.get("description", {}).get("value", "") for n in nodes)
+        assert tab.click("#settings-close", local=True)
+        until(lambda: tab.click("#plans button", "plan"))
+        until(lambda: tab.eval("el('allow')?.textContent.includes('0,10') && !el('allow').disabled"))
+        assert tab.eval("!el('review').textContent.includes('потолок') && !el('review').textContent.includes('987,65')")
+        # Deliver a new price for the same plan while an old approval waits behind the poll.
+        until(lambda: tab.eval("!pending && (()=>{contract.amount='0.24';send({type:'view'});el('allow').click();"
+                               "return queued?.[0].type==='decide';})()"))
+        until(lambda: tab.eval("el('estimate')?.textContent.includes('0,24') && el('allow')?.textContent.includes('0,24') && !el('allow').disabled"))
+        assert tab.eval("contract.frames.filter(m=>m.type==='review').length===2 && !contract.frames.some(m=>m.type==='decide')")
+
+        tab.pointer_click("catalog-open")
+        assert tab.eval("el('catalog-dialog').open && el('catalog-open').textContent==='Подключение' && "
+                        "el('catalog-check').textContent==='Проверить подключение' && !el('catalog').querySelector('input[type=file]')")
+        until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && !el('catalog-updated').hidden"))
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===1 && "
+                        "Object.keys(contract.frames.find(m=>m.type==='catalog')).join()==='type'")
+        assert tab.eval("el('catalog-results').innerText.includes('Изображения') && el('catalog-results').innerText.includes('Видео') && "
+                        "el('catalog-results').innerText.includes('не поддерживается') && el('catalog-results').innerText.includes('0,18')")
+        tab.eval("window.modelSwitch = id=>el('catalog-results').querySelector(`[role=switch][aria-label=\"${id}\"]`)")
+        nodes = tab.call("Accessibility.getFullAXTree")["nodes"]
+        assert any(not n["ignored"] and n.get("role", {}).get("value") == "switch" and
+                   n.get("name", {}).get("value") == "video-off" for n in nodes)
+        assert tab.eval("modelSwitch('image-on').ariaChecked==='true' && modelSwitch('video-off').ariaChecked==='false' && "
+                        "!modelSwitch('image-not-mapped')")
+        tab.screenshot(screens, "live-connection-before-selection")
+        assert tab.click(".catalog-model summary", "video-off", local=True)
+        tab.eval("contract.holdModel=true; window.videoDetail = document.querySelector('.catalog-model[open]');"
+                 "videoDetail.querySelector('select').value='1080p';"
+                 "videoDetail.querySelector('select').dispatchEvent(new Event('change')); modelSwitch('video-off').focus()")
+        tab.key(" ")
+        assert tab.eval("modelSwitch('video-off').ariaChecked==='false' && modelSwitch('video-off').ariaDisabled==='true'")
+        tab.key(" ")  # The in-flight control must not issue a duplicate or show an optimistic success.
+        until(lambda: tab.eval("typeof contract.releaseModel==='function' && (contract.holdModel=false, contract.releaseModel(), true)"))
+        until(lambda: tab.eval("modelSwitch('video-off')?.ariaChecked==='true' && !pending"), seconds=4)
+        assert tab.eval("(()=>{const i=contract.frames.findIndex(m=>m.type==='set_model');return "
+                        "JSON.stringify(contract.frames[i])===JSON.stringify({type:'set_model',action:'model-one-1',model_id:'video-off',enabled:true}) && "
+                        "contract.frames[i+1].type==='view' && contract.frames.filter(m=>m.type==='set_model').length===1;})()")
+        assert tab.eval("document.activeElement===modelSwitch('video-off') && document.activeElement.matches(':focus-visible') && "
+                        "videoDetail.isConnected && videoDetail.open && videoDetail.querySelector('output').textContent.includes('0,35') && "
+                        "catalogConnection.revision==='one-2' && !el('key-status').textContent.includes('Ключ изменился')")
+        tab.screenshot(screens, "live-connection-models")
+        tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+        tab.call("Emulation.setTouchEmulationEnabled", enabled=True)
+        tab.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
+        assert tab.eval("el('catalog-dialog').clientWidth>=el('catalog-dialog').scrollWidth && "
+                        "[...el('catalog-results').querySelectorAll('[role=switch]')].every(e=>{const r=e.getBoundingClientRect();"
+                        "return r.width>=44&&r.height>=44&&r.left>=0&&r.right<=innerWidth&&getComputedStyle(e).transitionDuration==='0s';})")
+        tab.eval("el('catalog-dialog').querySelector('.settings-body').scrollTop=0")
+        tab.screenshot(screens, "390-live-connection-models")
+        tab.eval("modelSwitch('video-off').scrollIntoView({block:'center'})")
+        tab.screenshot(screens, "390-live-connection-video")
+
+        until(lambda: tab.eval("!pending && (contract.enabled=['video-off'], contract.modelVersion++, send({type:'view'}))"))
+        until(lambda: tab.eval("modelSwitch('image-on').ariaChecked==='false'"))
+        tab.eval("contract.failModel=true; modelSwitch('video-off').focus()")
+        tab.key("Enter")
+        until(lambda: tab.eval("el('model-status').textContent.includes('Не удалось') && !pending"))
+        assert tab.eval("modelSwitch('video-off').ariaChecked==='true' && document.activeElement===modelSwitch('video-off')")
+        tab.eval("contract.failModel=false")
+        tab.key("Escape")
+        until(lambda: tab.eval("!el('catalog-dialog').open"))
+        tab.pointer_click("catalog-open")
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===1 && videoDetail.isConnected")
+
+        assert tab.click("#key-replace", local=True)
+        tab.eval("el('key-input').value='synthetic-key'")
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===1 && el('catalog-check').disabled")
+        until(lambda: tab.eval("!pending && (contract.modelVersion++, send({type:'view'}))"))
+        until(lambda: tab.eval("catalogConnection?.revision==='one-4' && !pending"))
+        assert tab.eval("el('key-input').value==='synthetic-key' && document.activeElement===el('key-input') && videoDetail.isConnected")
+        until(lambda: tab.click("#key-save"))
+        until(lambda: tab.eval("policy?.enabled===false && catalogConnection?.key_version==='two' && el('catalog-status').dataset.state==='ready'"))
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===2")
+        assert tab.eval("contract.frames.find(m=>m.type==='save_key').revision==='one-4' && !sessionStorage.getItem(storageKey).includes('synthetic-key')")
+        tab.eval("contract.catalogError=true")
+        until(lambda: tab.click("#catalog-check"))
+        until(lambda: tab.eval("el('catalog-status').dataset.state==='error'"))
+        assert tab.eval("!el('catalog-results').textContent && !el('catalog-updated').hidden")
+        until(lambda: tab.click("#key-delete"))
+        until(lambda: tab.click("#key-confirm"))
+        until(lambda: tab.eval("catalogConnection?.key_version==='three' && el('catalog-check').disabled"))
+        assert tab.eval("contract.frames.find(m=>m.type==='delete_key').revision==='two-4' && el('catalog-updated').hidden")
+        tab.screenshot(screens, "390-live-connection-no-key")
+
+        tab.eval("contract.catalogError=false; el('key-input').value='synthetic-new-key';"
+                 "el('key-input').dispatchEvent(new Event('input'))")
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===3")
+        until(lambda: tab.click("#key-save"))
+        until(lambda: tab.eval("el('catalog-status').dataset.state==='ready' && !pending"))
+        assert tab.eval("contract.frames.filter(m=>m.type==='catalog').length===4")
+
+        tab.eval("contract.dropModel=true; modelSwitch('video-off').focus()")
+        tab.key(" ")
+        until(lambda: tab.eval("el('private').hidden && !el('catalog-dialog').open"))
+        assert tab.eval("!el('catalog-results').textContent && el('read-status').textContent.includes('модели')")
+
+        def restore_live():
+            connected_count = tab.eval("el('catalog-only').checkVisibility() && !pending && "
+                                       "(socket.send=syntheticSend, send({type:'view'}))")
+            if connected_count:
+                connected(tab)
+            return connected_count
+
+        until(restore_live)
+        tab.pointer_click("catalog-open")
+        assert tab.eval("!el('catalog-results').textContent && contract.frames.filter(m=>m.type==='set_model').length===3 && "
+                        "contract.frames.filter(m=>m.type==='catalog').length===4")
+        until(lambda: tab.click("#catalog-check"))
+        until(lambda: tab.eval("modelSwitch('video-off')?.ariaChecked==='false'"))
+        assert tab.click("#key-replace", local=True)
+        tab.eval("contract.dropKey=true; el('key-input').value='synthetic-lost-key'")
+        until(lambda: tab.click("#key-save"))
+        until(lambda: tab.eval("el('private').hidden && !el('catalog-dialog').open"))
+        until(restore_live)
+        tab.pointer_click("catalog-open")
+        assert tab.eval("el('catalog-check').disabled && el('key-status').textContent.includes('Подтверждение потеряно') && "
+                        "!el('catalog-results').textContent && contract.frames.filter(m=>m.type==='catalog').length===5")
+        until(lambda: tab.eval("!pending && (contract.unverified=true, send({type:'view'}))"))
+        until(lambda: tab.eval("el('catalog').innerText.includes('Настройки подключения недоступны') && "
+                               "el('catalog').innerText.includes('Новые отправки заблокированы')"))
+        assert tab.eval("!(/файл|профиль/i.test(el('catalog').innerText)) && el('private').checkVisibility() && "
+                        "el('profile-pause').textContent==='Отправки заблокированы'")
+        tab.screenshot(screens, "390-live-connection-unverified")
 
 
 def connection_scenario(port, root, screens):
@@ -572,54 +767,60 @@ async def scenario(root, port, screens):
             tab.key("Escape")
             until(lambda: tab.eval("!el('catalog-dialog').open && document.activeElement === el('catalog-open')"))
 
-            # Apply a default disabled policy and intentionally different budget to one synthetic view.
+            # A default profile stays disabled until the owner explicitly enables it.
             until(lambda: foreign.eval("!pending && (()=>{const wire=socket.onmessage;"
                                        "socket.onmessage=e=>{const d=JSON.parse(e.data);if(d.type!=='view')return wire(e);"
                                        "socket.onmessage=wire;window.checkSettingsView=d;};return send({type:'view'});})()"))
             until(lambda: foreign.eval("!!window.checkSettingsView"))
             foreign.eval(f"view({{...checkSettingsView,policy:{json.dumps(asdict(Policy()))},"
-                         "budget:{...checkSettingsView.budget,available:123,daily:456,currency:'EUR'}})")
+                         "budget:{...checkSettingsView.budget,available:123,daily:456,currency:'USD'}})")
             assert foreign.click("#settings-open", local=True)
-            assert foreign.eval("[...el('budget-totals').querySelectorAll('strong')].map(n=>n.textContent)") == ["1,23\u00a0EUR", "4,56\u00a0EUR"]
-            assert foreign.eval("el('profile-budget').textContent.endsWith('1,23 EUR')")
-            assert foreign.click("#setting-enabled", local=True)
-            hint = foreign.eval("!el('advanced-settings').open && el('advanced-error').checkVisibility() && "
-                                "el('save').disabled && el('advanced-error').textContent")
-            assert hint and all(name in hint for name in ("валюта", "параллельные задания")), hint
-            foreign.eval("el('advanced-error').scrollIntoView({block:'end'})")
-            foreign.screenshot(screens, "advanced-validation")
-            assert foreign.click("#advanced-settings summary", local=True)
-            until(lambda: foreign.eval("!el('advanced-error').checkVisibility() && errors.currency.checkVisibility() && errors.slots.checkVisibility()"))
+            assert foreign.eval("[...el('budget-totals').querySelectorAll('strong')].map(n=>n.textContent)") == ["1,23\u00a0USD", "4,56\u00a0USD"]
+            assert foreign.eval("Object.keys(inputs).sort().join() === 'daily,enabled,paused,slots' && !el('advanced-settings')"), "Legacy settings are still exposed"
+            assert foreign.eval("!inputs.enabled.checked && inputs.enabled.checkVisibility() && el('save').disabled")
+            foreign.eval("inputs.daily.value='3,50';inputs.slots.value='2';inputs.daily.dispatchEvent(new Event('input'))")
+            assert foreign.eval("!inputs.enabled.checked && !el('save').disabled && !draftChanges.enabled")
+            foreign.call("Page.bringToFront")
+            foreign.eval("inputs.enabled.focus()")
+            foreign.key(" ")
+            assert foreign.eval("draftChanges.enabled && !el('save').disabled")
+            foreign.screenshot(screens, "limits-enable")
             assert foreign.click("#settings-close", local=True)
-            foreign.eval("el('advanced-settings').open=false;socket.onmessage({data:JSON.stringify(checkSettingsView)});delete window.checkSettingsView")
+            foreign.eval("socket.onmessage({data:JSON.stringify(checkSettingsView)});delete window.checkSettingsView")
 
             assert foreign.click("#settings-open", local=True)
             foreign.call("Page.bringToFront")
-            edit_before = foreign.eval("policy.edit")
+            daily_before = foreign.eval("policy.daily")
+            assert foreign.eval("el('shared-budget').checkVisibility() && !el('shared-budget').checked && el('save').disabled")
+            foreign.eval("el('shared-budget').click()")
+            assert foreign.eval("!el('save').disabled")
+            foreign.screenshot(screens, "limits-migration")
             assert foreign.eval("(()=>{const wire=socket.onmessage;window.policyFrames={};"
                                 "socket.onmessage=e=>{const d=JSON.parse(e.data);"
                                 "if(d.type==='view'||d.state==='POLICY_SAVED')policyFrames[d.type]=()=>wire(e);else wire(e);};"
                                 "window.normalPolicyFrames=()=>socket.onmessage=wire;"
-                                "inputs.edit.value='8,12';inputs.edit.dispatchEvent(new Event('input'));return true;})()")
+                                "inputs.daily.value='8,12';inputs.daily.dispatchEvent(new Event('input'));return true;})()")
             until(lambda: foreign.eval("!pending && send({type:'view'})"))
             assert foreign.click("#save", local=True)
             assert foreign.eval("queued?.[0].type==='save_policy' && [...Object.values(inputs),...Object.values(sliders)].every(e=>e.disabled) && "
                                 "el('settings-close').disabled && el('save').disabled"), "Settings stayed editable while save waited behind a read"
+            assert foreign.eval("Object.keys(queued[0].values).sort().join()==='daily,enabled,paused,slots'")
             foreign.key("Escape")
             assert foreign.eval("el('settings').open"), "Escape closed the dialog during a queued save"
             until(lambda: foreign.eval("!!policyFrames.view"))
             foreign.eval("policyFrames.view()")
             until(lambda: foreign.eval("!!policyFrames.receipt"))
-            assert foreign.eval("pending==='save_policy' && inputs.paused.disabled && sliders.edit.disabled")
+            assert foreign.eval("pending==='save_policy' && inputs.paused.disabled && sliders.daily.disabled")
             foreign.eval("inputs.paused.click()")
             assert foreign.eval("!inputs.paused.checked && el('settings').open")
             foreign.screenshot(screens, "limits-saving")
             foreign.eval("normalPolicyFrames();policyFrames.receipt()")
-            until(lambda: foreign.eval("policy?.edit===812 && !policy.paused && !el('settings').open"))
+            until(lambda: foreign.eval("policy?.daily===812 && !policy.paused && !el('settings').open"))
             assert foreign.click("#settings-open", local=True)
-            foreign.eval(f"inputs.edit.value=money({edit_before});inputs.edit.dispatchEvent(new Event('input'))")
+            assert foreign.eval("el('legacy-budget').hidden && !el('shared-budget').checked && el('save').disabled")
+            foreign.eval(f"inputs.daily.value=money({daily_before});inputs.daily.dispatchEvent(new Event('input'))")
             until(lambda: foreign.click("#save"))
-            until(lambda: foreign.eval(f"policy?.edit==={edit_before} && !el('settings').open"))
+            until(lambda: foreign.eval(f"policy?.daily==={daily_before} && !el('settings').open"))
 
             plan = await prepare(first, "Два синтетических референса: синий, затем красный.", label=source)
             assert (await call(first, "submit", plan_id=plan))["state"] == "CONSENT_REQUIRED"
@@ -1187,6 +1388,20 @@ async def scenario(root, port, screens):
             tab.eval("el('selected-request').scrollIntoView({block:'nearest'})")
             tab.screenshot(screens, "completed-request")
             assert tab.click("#selected-request summary", local=True)
+            until(lambda: tab.click("#job-controls"))
+            until(lambda: tab.eval("el('job-dialog').open && !!el('job-open') && !!el('job-charge')"))
+            assert tab.eval("!el('job-cancel') && !el('job-recover')")
+            tab.screenshot(screens, "job-controls")
+            tab.pointer_click("job-charge")
+            assert tab.eval("document.activeElement.id==='job-value'")
+            tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=False)
+            tab.call("Input.insertText", text="0,10")
+            tab.screenshot(screens, "job-receipt-narrow")
+            tab.pointer_click("job-confirm")
+            until(lambda: tab.eval("el('job-feedback').textContent.includes('сохранена')"))
+            tab.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+            tab.key("Escape")
+            until(lambda: tab.eval("!el('job-dialog').open"))
             tab.pointer_click("wipe-button")
             assert tab.eval("!el('split').hidden && el('caption-first').title && el('caption-second').title")
             no_inputs = await prepare(first, "Проверка пустой сцены после шторки", "image.generate", KREA, (), seed=None)
@@ -1311,16 +1526,7 @@ async def scenario(root, port, screens):
             until(lambda: foreign.eval("!el('settings').open"))
             assert foreign.click("#settings-open", local=True)
             assert foreign.eval("!inputs.paused.checked"), "Cancelled settings draft leaked into reopened dialog"
-            foreign.eval("el('advanced-settings').open=true;inputs.currency.value='EUR';inputs.currency.dispatchEvent(new Event('input'))")
-            until(lambda: foreign.click("#save"))
-            until(lambda: foreign.eval("el('settings-status').textContent.includes('если в финансовом журнале уже есть задания')"))
-            reread_queue(foreign)
-            assert foreign.eval("el('settings').open && inputs.currency.value==='EUR' && policy.currency==='USD' && "
-                                "el('settings-status').textContent.includes('Верните прежнюю валюту') && "
-                                "!el('notice').textContent.includes('INVALID_POLICY')")
-            assert foreign.click("#settings-close", local=True) and foreign.click("#settings-open", local=True)
-            foreign.eval("el('advanced-settings').open=false")
-            previous_edit = foreign.eval("policy.edit")
+            previous_daily = foreign.eval("policy.daily")
             foreign.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
             assert foreign.eval("document.activeElement===el('settings-close')")
             foreign.key("Tab")
@@ -1329,31 +1535,31 @@ async def scenario(root, port, screens):
             assert foreign.eval("el('budget').querySelector('details').open && el('budget-breakdown').textContent.includes('Резерв')")
             foreign.key("Enter")
             foreign.key("Tab")
-            assert foreign.eval("document.activeElement===inputs.enabled")
-            foreign.eval("inputs.edit.value='';inputs.edit.dispatchEvent(new Event('input'))")
-            assert foreign.eval("el('save').disabled && inputs.edit.getAttribute('aria-invalid')==='true'")
-            foreign.eval("inputs.edit.value='9999999999,99';inputs.edit.dispatchEvent(new Event('input'))")
-            assert foreign.eval("sliders.edit.value==='999999999999' && draftChanges.edit===999999999999 && Object.keys(draftChanges).length===1")
-            foreign.eval("inputs.edit.value='0';inputs.edit.dispatchEvent(new Event('input'))")
-            assert foreign.eval("sliders.edit.value==='0' && draftChanges.edit===0")
-            foreign.eval("inputs.edit.value='9.26';inputs.edit.dispatchEvent(new Event('input'));sliders.edit.focus()")
+            assert foreign.eval("document.activeElement===inputs.paused && !inputs.enabled.checkVisibility()")
+            foreign.eval("inputs.daily.value='';inputs.daily.dispatchEvent(new Event('input'))")
+            assert foreign.eval("el('save').disabled && inputs.daily.getAttribute('aria-invalid')==='true'")
+            foreign.eval("inputs.daily.value='9999999999,99';inputs.daily.dispatchEvent(new Event('input'))")
+            assert foreign.eval("sliders.daily.value==='999999999999' && draftChanges.daily===999999999999")
+            foreign.eval("inputs.daily.value='0';inputs.daily.dispatchEvent(new Event('input'))")
+            assert foreign.eval("sliders.daily.value==='0' && draftChanges.daily===0 && !draftChanges.enabled && !el('save').disabled")
+            foreign.eval("inputs.daily.value='9.26';inputs.daily.dispatchEvent(new Event('input'));sliders.daily.focus()")
             foreign.key("ArrowRight")
-            assert foreign.eval("inputs.edit.value==='9,27' && draftChanges.edit===927")
+            assert foreign.eval("inputs.daily.value==='9,27' && draftChanges.daily===927")
             reread_queue(foreign)
-            assert foreign.eval("inputs.edit.value==='9,27' && policy.edit!==927")
+            assert foreign.eval("inputs.daily.value==='9,27' && policy.daily!==927")
             until(lambda: foreign.eval("!pending && (socket.close(), true)"))
-            until(lambda: foreign.eval("!authorized && el('settings').open && el('save').disabled && inputs.edit.value==='9,27'"))
+            until(lambda: foreign.eval("!authorized && el('settings').open && el('save').disabled && inputs.daily.value==='9,27'"))
             connected(foreign)
-            until(lambda: foreign.eval("!el('save').disabled && inputs.edit.value==='9,27'"))
+            until(lambda: foreign.eval("!el('save').disabled && inputs.daily.value==='9,27'"))
             foreign.eval("document.querySelector('.settings-body').scrollTop=0")
             assert foreign.eval("el('save').getBoundingClientRect().bottom < innerHeight")
-            assert foreign.eval("[...Object.keys(sliders).flatMap(n=>[inputs[n],sliders[n]]),inputs.enabled,inputs.paused].every(e=>{"
+            assert foreign.eval("[inputs.daily,sliders.daily,inputs.slots,inputs.paused].every(e=>{"
                                 "const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})")
             foreign.screenshot(screens, "limits")
             foreign.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
             foreign.call("Emulation.setTouchEmulationEnabled", enabled=True)
             foreign.call("Emulation.setEmulatedMedia", features=[dict(name="prefers-reduced-motion", value="reduce")])
-            assert foreign.eval("inputs.enabled.getBoundingClientRect().height>=44 && "
+            assert foreign.eval("inputs.paused.getBoundingClientRect().height>=44 && "
                                 "getComputedStyle(el('save')).transitionDuration==='0s' && "
                                 "el('save').getBoundingClientRect().bottom < innerHeight")
             assert foreign.eval("(()=>{const [a,b]=el('budget-totals').querySelectorAll('strong');return "
@@ -1367,7 +1573,7 @@ async def scenario(root, port, screens):
                 foreign.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[touch])
                 foreign.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
                 until(lambda: foreign.eval(f"inputs.paused.checked==={json.dumps(expected)}"))
-            assert foreign.eval("Object.keys(draftChanges).length===1 && draftChanges.edit===927")
+            assert foreign.eval("draftChanges.daily===927 && !draftChanges.paused")
             foreign.screenshot(screens, "390-limits")
             foreign.call("Emulation.setDeviceMetricsOverride", width=720, height=450, deviceScaleFactor=2, mobile=False)
             assert foreign.eval("(()=>{const b=el('save'),r=b.getBoundingClientRect();"
@@ -1381,10 +1587,10 @@ async def scenario(root, port, screens):
             assert tab.eval("(() => {const b=el('allow');const wire=socket.send;window.staleDecides=0;"
                             "socket.send=(raw)=>{if(JSON.parse(raw).type==='decide')staleDecides++;wire.call(socket,raw);};"
                             "send=actualSend;send({type:'view'});b.click();return queued?.[0].type==='decide';})()")
-            until(lambda: tab.eval("policy?.edit===927 && !pending && !queued"))
+            until(lambda: tab.eval("policy?.daily===927 && !pending && !queued"))
             assert tab.eval("staleDecides===0 && !el('allow') && !el('deny') && el('review').textContent.includes('больше не в очереди')")
             reread_queue(rival)
-            assert rival.eval(f"policy?.edit===927 && !items.has('{delayed_plan}') && !el('allow') && !el('deny') && "
+            assert rival.eval(f"policy?.daily===927 && !items.has('{delayed_plan}') && !el('allow') && !el('deny') && "
                               "el('review').textContent.includes('больше не в очереди')")
             rival.eval("finishDecode.forEach(f=>f());HTMLImageElement.prototype.decode=realDecode")
             assert (await call(first, "list_jobs", plan_id=stale, wait_ms=1500))["review"]["state"] == "POLICY_CHANGED"
@@ -1398,9 +1604,9 @@ async def scenario(root, port, screens):
             assert transport.count("POST") == 2
 
             assert foreign.click("#settings-open", local=True)
-            foreign.eval(f"inputs.edit.value=money({previous_edit});inputs.edit.dispatchEvent(new Event('input'))")
+            foreign.eval(f"inputs.daily.value=money({previous_daily});inputs.daily.dispatchEvent(new Event('input'))")
             until(lambda: foreign.click("#save"))
-            until(lambda: tab.eval(f"policy?.edit==={previous_edit}"))
+            until(lambda: tab.eval(f"policy?.daily==={previous_daily}"))
             assert tab.eval("!el('allow') && staleDecides===0") and rival.eval("!el('allow') && !el('deny')")
             assert tab.click("#recent button", local=True)
             reread_queue(tab)
@@ -1491,21 +1697,21 @@ async def scenario(root, port, screens):
             budget = (await call(first, "list_jobs"))["budget"]
             spent = budget["daily"] - budget["available"]
             assert spent > 0
-            for enabled, paused, reason, badge, message in (
-                (False, True, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
-                (False, False, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
-                (True, True, "PAUSED", "Пауза", "Включена пауза новых отправок."),
-                (True, False, "BUDGET_LIMIT", "Недостаточно лимита", "Недостаточно локального остатка."),
+            for cap, enabled, paused, reason, badge, message in (
+                (0, False, True, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
+                (spent, False, False, "PAYMENT_DISABLED", "Отправки выключены", "Новые платные отправки выключены."),
+                (spent, True, True, "PAUSED", "Пауза", "Включена пауза новых отправок."),
+                (spent, True, False, "BUDGET_LIMIT", "Недостаточно лимита", "Недостаточно локального остатка."),
             ):
-                # The journal reports signed headroom, including when payment is disabled.
-                cap = spent
                 assert foreign.click("#settings-open", local=True)
-                foreign.eval(f"inputs.daily.value=money({cap}); inputs.enabled.checked={json.dumps(enabled)};"
+                foreign.eval(f"inputs.daily.value=money({cap});"
                              f"inputs.paused.checked={json.dumps(paused)}; inputs.daily.dispatchEvent(new Event('input'))")
+                if enabled and foreign.eval("inputs.enabled.checkVisibility()"):
+                    assert foreign.click("#setting-enabled", local=True)
                 until(lambda: foreign.click("#save"))
                 until(lambda: foreign.eval("!el('settings').open"))
                 until(lambda: tab.eval(f"policy?.daily==={cap} && policy.enabled==={json.dumps(enabled)} && "
-                                       f"policy.paused==={json.dumps(paused)} && available===0"))
+                                       f"policy.paused==={json.dumps(paused)} && available==={cap - spent}"))
                 blocked_plan = await prepare(first, f"Причина запрета {enabled}/{paused}.")
                 until(lambda: tab.click("#plans button", blocked_plan))
                 until(lambda: tab.eval(f"snapshot?.plan_id==='{blocked_plan}'"))
@@ -1515,20 +1721,20 @@ async def scenario(root, port, screens):
 
             # Lose the acknowledgement after another tab has begun editing the same revision.
             assert tab.click("#settings-open", local=True) and foreign.click("#settings-open", local=True)
-            tab.eval("inputs.edit.value='6,34';inputs.edit.dispatchEvent(new Event('input'))")
-            foreign.eval("inputs.edit.value='8,19';inputs.edit.dispatchEvent(new Event('input'))")
+            tab.eval("inputs.daily.value='6,34';inputs.daily.dispatchEvent(new Event('input'))")
+            foreign.eval("inputs.daily.value='8,19';inputs.daily.dispatchEvent(new Event('input'))")
             foreign.eval("{const normal=socket.onmessage;socket.onmessage=e=>{"
                          "if(JSON.parse(e.data).state==='POLICY_SAVED')socket.close();else normal(e);};}")
             until(lambda: foreign.click("#save"))
             until(lambda: foreign.eval("settingsUncertain===true && el('settings').open && el('save').disabled"))
             connected(foreign)
-            until(lambda: foreign.eval("policy?.edit===819 && el('save').disabled && inputs.edit.value==='8,19'"))
+            until(lambda: foreign.eval("policy?.daily===819 && el('save').disabled && inputs.daily.value==='8,19'"))
             reread_queue(tab)
-            assert tab.eval("policy.edit===819 && inputs.edit.value==='6,34' && el('save').disabled && "
+            assert tab.eval("policy.daily===819 && inputs.daily.value==='6,34' && el('save').disabled && "
                             "el('settings-status').textContent.includes('в другом окне')")
             assert tab.click("#settings-close", local=True) and foreign.click("#settings-close", local=True)
             assert foreign.click("#settings-open", local=True)
-            assert foreign.eval("inputs.edit.value==='8,19' && el('save').disabled")
+            assert foreign.eval("inputs.daily.value==='8,19' && el('save').disabled")
             assert foreign.click("#settings-close", local=True)
             assert transport.count("POST") == 3
 
@@ -1563,6 +1769,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chrome", type=Path)
     parser.add_argument("--screens", type=Path)
+    parser.add_argument("--panel-contract-only", action="store_true", help="Run only the browser test with synthetic live frames")
     parser.add_argument("--child", nargs=2)
     args = parser.parse_args()
     sys.addaudithook(loopback_only)
@@ -1600,6 +1807,10 @@ def main():
             try:
                 marker = profile / "DevToolsActivePort"
                 port = int(until(lambda: marker.read_text().splitlines() if marker.exists() else None)[0])
+                live_panel_contract(port, args.screens)
+                if args.panel_contract_only:
+                    print("Manual panel contract: Chrome and synthetic live frames")
+                    return
                 with closing(ChromeTab(port, "about:blank")) as tab:
                     adapter = Path(__file__).resolve().parents[1] / "examples" / "amp-source-thread.ts"
                     module = "data:text/javascript;base64," + base64.b64encode(adapter.read_bytes()).decode("ascii")

@@ -343,21 +343,22 @@ class Queue(Rig, unittest.TestCase):
                 self.assertEqual(self.transport.count("POST"), before + 2)
 
     def test_tariff_expiring_after_reservation_refuses_post_and_frees_slot(self):
-        from dataclasses import replace
-
         other, _, consent = self.second_session()
         args = dict(model_id=KREA, operation="image.generate", prompt="only synthetic", parameters={},
                     references=[], ceiling="1.00", currency="USD")
         old = other.call("prepare", args)
         self.assertTrue(consent.review(old["plan_id"], lambda _: True))
-        self.app.adapter.maps[KREA] = replace(self.app.adapter.maps[KREA], tariff_expiry=self.now + 60)
-        plan = self.prepare()
-        self.assertEqual(plan["operation_key"], old["operation_key"])
-        self.assertTrue(self.approve(plan))
         for slot in range(3):
             active = self.prepare(prompt=f"unrelated {slot}")
             self.assertTrue(self.approve(active))
             self.assertEqual(self.submit(active)["state"], "ACCEPTED")
+        route = "GET", "/models?kind=image"
+        reply = self.transport._catalog(route[1])
+        next(row for row in reply.data["data"] if row["id"] == KREA)["pricing"]["expires_at"] = int(self.now + 60)
+        self.transport.replies[route] = reply
+        plan = self.prepare()
+        self.assertEqual(plan["operation_key"], old["operation_key"])
+        self.assertTrue(self.approve(plan))
         reserve = self.app.journal.reserve
 
         def expires_after_commit(plan, attempt):
@@ -365,6 +366,7 @@ class Queue(Rig, unittest.TestCase):
             self.now = plan.expires_at
             return reserved
 
+        self.transport.replies[route] = reply
         with patch.object(self.app.journal, "reserve", side_effect=expires_after_commit):
             expired = self.submit(plan)
         self.assertEqual(expired["state"], "PLAN_EXPIRED")

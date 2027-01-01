@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from xfield_mcp import simulation
-from xfield_mcp.adapter import ORIGIN, Reply
+from xfield_mcp import service, simulation
+from xfield_mcp.adapter import ORIGIN, Adapter, Reply
 from xfield_mcp.policy import Policy
 from xfield_mcp.service import Fault
 
@@ -335,6 +335,140 @@ class Contract(Rig, unittest.TestCase):
         self.assertEqual(self.transport.count("GET", "/models?kind=video"), 0)
         self.assertEqual(self.transport.count("POST"), 1)
 
+    def test_prepare_defaults_to_usd_and_uses_fresh_catalog_instead_of_local_tariff(self):
+        local = self.app.adapter.maps[KREA]
+        self.app.adapter.maps[KREA] = replace(local, tariff_expiry=1, currency="EUR", per_second=True)
+        self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.11"),))
+        args = dict(operation="image.generate", model_id=KREA, prompt="fresh catalog", parameters={}, references=[])
+        plan = self.call("prepare", **args)
+        self.assertEqual(plan["state"], "PREPARED", plan)
+        self.assertEqual((plan["amount"], plan["currency"], plan["ceiling"]), ("0.11", "USD", None))
+        self.assertEqual((plan["price"]["rate"], plan["price"]["unit"], plan["price"]["quantity"]), ("0.11", "request", 1))
+        described = self.call("describe_model", model_id=KREA)["tariff"]
+        self.assertEqual((described["currency"], described["unit"], described["rates"]), ("USD", "request", {"": "0.11"}))
+        self.assertEqual(self.call("prepare", **args, ceiling="0.10")["state"], "PRICE_LIMIT")
+        self.assertTrue(self.approve(plan))
+        self.assertEqual(self.submit(plan)["state"], "ACCEPTED")
+
+    def test_reprice_needs_new_manual_approval_and_new_submit_fingerprint(self):
+        plan = self.prepare(QWEN, references=["red.png"])
+        original = self.app.plans[plan["plan_id"]]
+        self.assertEqual(plan["amount"], "0.10")
+        self.assertTrue(self.approve(plan))
+        self.transport.maps[QWEN] = replace(self.transport.maps[QWEN], rates=(("", "0.11"),))
+        updated = self.submit(plan)
+        self.assertEqual(updated["state"], "PRICE_CHANGED", updated)
+        self.assertEqual((updated["plan_id"], updated["amount"], updated["previous_amount"]), (plan["plan_id"], "0.11", "0.10"))
+        (review,) = self.app.review_plans()
+        self.assertEqual((review.snapshot, review.references, review.op_key),
+                         (original.snapshot, original.references, original.op_key))
+        self.assertEqual(self.call("list_jobs", plan_id=plan["plan_id"])["review"]["state"], "CONSENT_REQUIRED")
+        with self.assertRaisesRegex(Fault, "PLAN_CHANGED"):
+            self.app.owner_decision(plan["plan_id"], plan["fingerprint"], True)
+        self.assertTrue(self.approve(updated))
+        for args in ({}, {"fingerprint": plan["fingerprint"]}):
+            self.assertEqual(self.call("submit", plan_id=plan["plan_id"], **args)["state"], "PLAN_CHANGED")
+        self.assertEqual(self.transport.count("POST"), 0)
+        job = self.call("submit", plan_id=plan["plan_id"], fingerprint=updated["fingerprint"])
+        self.assertEqual((job["state"], job["amount"]), ("ACCEPTED", "0.11"))
+        self.assertEqual(self.transport.count("POST"), 1)
+
+    def test_manual_observation_during_input_read_returns_same_plan_to_review(self):
+        plan = self.prepare(QWEN, references=["red.png"])
+        pid = plan["plan_id"]
+        original = self.app.plans[pid]
+        self.assertEqual(plan["amount"], "0.10")
+        self.assertTrue(self.approve(plan))
+        adapter = self.app.adapter
+        manual = Adapter(self.transport, adapter.maps, adapter.allowed, (), adapter.now, offers=adapter.offers)
+        read = service.read_reference
+        reading, resume = Event(), Event()
+
+        def slow_read(*args, **kwargs):
+            reading.set()  # The submission has a quote but hasn't finished compiling its body.
+            self.assertTrue(resume.wait(5))
+            return read(*args, **kwargs)
+
+        route = "/models?kind=image"
+        before = self.transport.count("GET", route)
+        with patch.object(service, "read_reference", slow_read), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.submit, plan)
+            try:
+                self.assertTrue(reading.wait(5))
+                self.transport.maps[QWEN] = replace(self.transport.maps[QWEN], rates=(("", "0.11"),))
+                self.assertEqual(manual.describe(QWEN)["tariff"]["rates"], {"": "0.11"})
+            finally:
+                resume.set()
+            updated = pending.result(timeout=5)
+
+        self.assertEqual(updated["state"], "PRICE_CHANGED", updated)
+        self.assertEqual((updated["plan_id"], updated["amount"], updated["previous_amount"]), (pid, "0.11", "0.10"))
+        self.assertEqual(self.transport.count("GET", route) - before, 3)  # Initial recheck, Manual, one fresh retry.
+        (review,) = self.app.review_plans()
+        self.assertEqual((review.snapshot, review.references, review.request_sha256),
+                         (original.snapshot, original.references, original.request_sha256))
+        self.assertEqual(self.submit(plan)["state"], "CONSENT_REQUIRED")
+        self.assertTrue(self.approve(updated))
+        self.assertEqual(self.call("submit", plan_id=pid, fingerprint=plan["fingerprint"])["state"], "PLAN_CHANGED")
+        self.assertEqual(self.transport.count("POST"), 0)
+        job = self.call("submit", plan_id=pid, fingerprint=updated["fingerprint"])
+        self.assertEqual((job["state"], job["amount"], self.transport.count("POST")), ("ACCEPTED", "0.11", 1))
+
+    def test_manual_observation_during_input_read_keeps_dispatch_guards(self):
+        adapter = self.app.adapter
+        manual = Adapter(self.transport, adapter.maps, adapter.allowed, (), adapter.now, offers=adapter.offers)
+        read = service.read_reference
+        route = "/models?kind=image"
+        mapping = self.transport.maps[QWEN]
+        cases = (("changes twice", ["0.11", "0.12"], 2, "PLAN_CHANGED"),
+                 ("unavailable", ["invalid"], 1, "PLAN_CHANGED"),
+                 ("file changed", ["0.11"], 2, "PLAN_CHANGED"),
+                 ("revoked", ["0.11"], 2, "CONSENT_REVOKED"))
+        for case, rates, expected_reads, state in cases:
+            with self.subTest(case=case):
+                reference = self.root / "inputs" / "red.png"
+                reference.write_bytes(png("red"))
+                self.transport.maps[QWEN] = mapping
+                plan = self.prepare(QWEN, references=["red.png"])
+                self.assertTrue(self.approve(plan))
+                observed = iter(rates)
+
+                def race(*args, **kwargs):
+                    if (rate := next(observed, None)) is not None:
+                        self.transport.maps[QWEN] = replace(mapping, rates=(("", rate),))
+                        manual.catalog("image", fresh=True)
+                        if case == "file changed":
+                            reference.write_bytes(png("blue"))
+                        if case == "revoked":
+                            self.assertTrue(self.app.revoke_waiting(plan["plan_id"]))
+                    return read(*args, **kwargs)
+
+                before = self.transport.count("GET", route)
+                with patch.object(service, "read_reference", side_effect=race) as reader:
+                    self.assertEqual(self.submit(plan)["state"], state)
+                    self.assertEqual(reader.call_count, expected_reads)
+                self.assertEqual(self.transport.count("GET", route) - before, expected_reads + len(rates))
+                self.assertEqual(self.app.review_plans(), ())
+                self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_repriced_plan_stays_reviewable_without_enough_daily_budget(self):
+        policy = replace(self.app.journal.policy(), daily=20, create=20, edit=20, video=20)
+        self.app.journal.save_policy(policy)
+        plan = self.prepare(prompt="will reprice")
+        self.assertTrue(self.approve(plan))
+        other = self.prepare(prompt="uses half the budget")
+        self.assertTrue(self.approve(other))
+        self.assertEqual(self.submit(other)["state"], "ACCEPTED")
+        self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.11"),))
+        updated = self.submit(plan)
+        self.assertEqual(updated["state"], "PRICE_CHANGED", updated)
+        self.assertEqual(self.app.journal.budget()["available"], 10)
+        self.assertEqual([p.plan_id for p in self.app.review_plans()], [plan["plan_id"]])
+        with self.assertRaises(Fault) as blocked:
+            self.approve(updated)
+        self.assertEqual(blocked.exception.code, "BUDGET_LIMIT")
+        self.assertEqual(self.transport.count("POST"), 1)
+
     def test_nested_schema_with_matching_catalog_price_can_submit(self):
         schema = self.app.adapter.maps[KREA].schema
         pricing = dict(currency="USD", unit="request", rates={"": "0.100"})
@@ -359,7 +493,7 @@ class Contract(Rig, unittest.TestCase):
         route = ("GET", "/models?kind=video")
         for rates, state in (({"480p": "0.037", "720p": "0.081"}, "PREPARED"),
                              ({"720p": "0.037"}, "PRICE_UNAVAILABLE"),
-                             ({"480p": "0.0370000001"}, "PRICE_UNAVAILABLE")):
+                             ({"480p": "0.0370000001"}, "PREPARED")):
             with self.subTest(rates=rates):
                 pricing = dict(currency="USD", unit="second", by_resolution=rates)
                 self.transport.replies[route] = Reply(200, {"data": [
@@ -368,6 +502,8 @@ class Contract(Rig, unittest.TestCase):
                 self.assertEqual(plan["state"], state, plan)
                 if state == "PREPARED":
                     self.assertEqual(plan["amount"], "0.26")
+                    self.assertEqual((plan["price"]["rate"], plan["price"]["quantity"], plan["price"]["unit"]),
+                                     (rates["480p"], 7, "second"))
         self.assertEqual(self.transport.count("POST"), 0)
 
     def test_conflicting_schema_never_falls_back_to_the_local_match(self):
@@ -388,8 +524,7 @@ class Contract(Rig, unittest.TestCase):
         def catalog(**fields):
             self.transport.replies["GET", route] = Reply(200, {"data": [dict(id=KREA, input_schema=schema, **fields)]})
 
-        changes = (dict(pricing=dict(pricing, rates={"": "0.0999999999"})),  # Still rounds to $0.10.
-                   {}, dict(pricing=dict(pricing, expires_at=int(self.now))),
+        changes = ({}, dict(pricing=dict(pricing, expires_at=int(self.now))),
                    dict(pricing=pricing, tariff=dict(pricing, currency="EUR")),
                    dict(pricing=dict(pricing, rates={"": "private malformed price"})))
         for index, fields in enumerate(changes):
@@ -405,9 +540,31 @@ class Contract(Rig, unittest.TestCase):
         self.assertEqual(self.call("list_jobs")["jobs"], [])
         self.assertEqual(self.transport.count("POST"), 0)
 
-    def test_new_quote_during_dispatch_invalidates_the_reserved_request(self):
+    def test_exact_rate_change_requires_consent_even_if_rounding_keeps_amount(self):
         plan = self.prepare()
         self.assertTrue(self.approve(plan))
+        self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.0999999999"),))
+        replacement = self.submit(plan)
+        self.assertEqual((replacement["state"], replacement["amount"], replacement["price"]["rate"]),
+                         ("PRICE_CHANGED", "0.10", "0.0999999999"))
+        self.assertNotEqual(replacement["fingerprint"], plan["fingerprint"])
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_repricing_does_not_raise_an_explicit_legacy_ceiling(self):
+        plan = self.prepare(ceiling="0.10")
+        self.assertTrue(self.approve(plan))
+        self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.11"),))
+        replacement = self.submit(plan)
+        self.assertEqual((replacement["state"], replacement["ceiling"]), ("PRICE_CHANGED", "0.10"))
+        with self.assertRaisesRegex(Fault, "PRICE_LIMIT"):
+            self.approve(replacement)
+        self.assertEqual(self.transport.count("POST"), 0)
+
+    def test_new_quote_during_dispatch_invalidates_the_reserved_request(self):
+        plan = self.prepare()
+        competing = self.prepare()
+        self.assertTrue(self.approve(plan))
+        self.assertTrue(self.approve(competing))
         ready, resume = Event(), Event()
         submit = self.app.adapter.submit
 
@@ -421,14 +578,19 @@ class Contract(Rig, unittest.TestCase):
             try:
                 self.assertTrue(ready.wait(5))
                 self.transport.maps[KREA] = replace(self.transport.maps[KREA], rates=(("", "0.11"),))
-                self.assertEqual(self.prepare(prompt="other")["state"], "PRICE_UNAVAILABLE")
+                self.assertEqual(self.prepare(prompt="other")["amount"], "0.11")
             finally:
                 resume.set()
             result = first.result(timeout=5)
         self.assertEqual(self.transport.count("POST"), 0)
-        self.assertEqual(result["state"], "NOT_SENT")
-        self.assertEqual(self.submit(plan), result)
         self.assertEqual(self.app.journal.policy_and_budget()[1]["active"], 0)
+        self.assertEqual((result["state"], result["plan_id"], result["amount"]), ("PRICE_CHANGED", plan["plan_id"], "0.11"))
+        self.assertEqual(self.submit(competing)["state"], "STALE_PLAN")
+        self.assertEqual(self.submit(plan)["state"], "CONSENT_REQUIRED")
+        self.assertTrue(self.approve(result))
+        self.assertEqual(self.submit(plan)["state"], "PLAN_CHANGED")
+        self.assertEqual(self.call("submit", plan_id=plan["plan_id"], fingerprint=result["fingerprint"])["state"], "ACCEPTED")
+        self.assertEqual(self.transport.count("POST"), 1)
 
     def test_catalog_expiry_limits_the_displayed_quote_and_allows_an_unchanged_recheck(self):
         expires = int(self.now + 10)
@@ -674,13 +836,16 @@ class Contract(Rig, unittest.TestCase):
         from unittest.mock import patch
 
         base = self.now
-        mapping = self.app.adapter.maps[KREA]
-        self.app.adapter.maps[KREA] = replace(mapping, tariff_expiry=base + 60)
         for elapsed, state in ((59, "ACCEPTED"), (60, "PLAN_EXPIRED"), (61, "PLAN_EXPIRED")):
             self.now = base
+            reply = self.transport._catalog("/models?kind=image")
+            next(row for row in reply.data["data"] if row["id"] == KREA)["pricing"]["expires_at"] = int(base + 60)
+            route = "GET", "/models?kind=image"
+            self.transport.replies[route] = reply
             plan = self.prepare(prompt=str(elapsed))
             self.assertEqual(plan["expires_at"], base + 60)
             self.assertTrue(self.approve(plan))
+            self.transport.replies[route] = reply
             reserve = self.app.journal.reserve
 
             def delayed(plan, attempt):
@@ -693,7 +858,7 @@ class Contract(Rig, unittest.TestCase):
 
     def test_changes_after_consent_invalidate_exact_snapshot(self):
         refs = self.root / "inputs" / "red.png"
-        for what in ("file", "tariff", "rate", "currency", "expiry", "map", "snapshot", "seed"):
+        for what in ("file", "currency", "expiry", "map", "snapshot", "seed"):
             with self.subTest(what=what):
                 refs.write_bytes(png("red"))
                 plan = self.prepare(QWEN, references=["red.png"])
@@ -702,14 +867,11 @@ class Contract(Rig, unittest.TestCase):
                 record = self.app.adapter.maps[QWEN]
                 if what == "file":
                     refs.write_bytes(png("green"))
-                elif what == "tariff":
-                    self.app.adapter.maps[QWEN] = replace(record, tariff_version="different")
-                elif what == "rate":
-                    self.app.adapter.maps[QWEN] = replace(record, rates=(("", "0.15"),))
-                elif what == "currency":
-                    self.app.adapter.maps[QWEN] = replace(record, currency="EUR")
-                elif what == "expiry":
-                    self.app.adapter.maps[QWEN] = replace(record, tariff_expiry=self.now + 120)
+                elif what in ("currency", "expiry"):
+                    reply = self.transport._catalog("/models?kind=image")
+                    pricing = next(row for row in reply.data["data"] if row["id"] == QWEN)["pricing"]
+                    pricing.update({"currency": "EUR"} if what == "currency" else {"expires_at": int(self.now)})
+                    self.transport.replies["GET", "/models?kind=image"] = reply
                 elif what == "map":
                     self.app.adapter.maps[QWEN] = replace(record, ref_field="image_url")
                 elif what == "snapshot":

@@ -118,40 +118,9 @@ async def serve(invoke, stop=None, *, mode="simulate", on_input_end=None):
                 await server.run(replayed, write, options)
 
 
-def run_session(app, gui):
+def run_session(app):
     try:
-        if not gui:
-            run_stdio(lambda: serve(app.call, mode=app.mode))
-            return
-        import tkinter as tk
-
-        from .gui import OwnerWindow
-
-        root = tk.Tk()
-        owner = OwnerWindow(root, app)
-        stop = Event()
-        with ThreadPoolExecutor(1, thread_name_prefix="xfield-stdio") as pool:
-            run = pool.submit(run_stdio, lambda: serve(app.call, stop, mode=app.mode))
-
-            def check():
-                if run.done():
-                    root.quit()
-                else:
-                    root.after(100, check)
-
-            def close():
-                root.withdraw()
-                stop.set()
-
-            root.protocol("WM_DELETE_WINDOW", close)
-            root.after(100, check)
-            try:
-                root.mainloop()
-            finally:
-                stop.set()
-                owner.pool.shutdown(cancel_futures=True)
-                root.destroy()
-            run.result()
+        run_stdio(lambda: serve(app.call, mode=app.mode))
     finally:
         app.close()
 
@@ -176,20 +145,16 @@ def run_manual(app):
 
 
 def setup(project):
-    import tkinter as tk
-    from tkinter import filedialog, messagebox
+    from .live import open_manual
+    from .panel import Panel
+    from .tray import run_tray
 
-    from .live import provision, state_path
-
-    root = tk.Tk()
-    root.withdraw()
+    app = open_manual(project)
     try:
-        path = filedialog.askopenfilename(parent=root, title="Подтверждённый пакет XField для этого аккаунта", filetypes=[("JSON", "*.json")])
-        if path and messagebox.askyesno("Привязка проекта", f"Привязать рабочий профиль к каталогу?\n{project}\n\nСеть и отправка останутся выключены.",
-                                        default="no", parent=root):
-            provision(state_path(), project, Path(path))
+        with Panel(app) as panel:
+            run_tray(panel, Event(), None)
     finally:
-        root.destroy()
+        app.close()
 
 
 def main():
@@ -197,13 +162,12 @@ def main():
     parser.add_argument("--mode", default="simulate")
     parser.add_argument("--provider", default="xfield")
     parser.add_argument("--project", type=Path)
-    parser.add_argument("--gui", action="store_true")
-    parser.add_argument("--manual", action="store_true")
+    parser.add_argument("--manual", "--gui", action="store_true")
     parser.add_argument("--catalog", action="store_true")
     parser.add_argument("--setup", action="store_true")
     try:
         args, extra = parser.parse_known_args()
-        if extra or args.manual and (args.gui or args.setup):
+        if extra or args.manual and args.setup:
             raise Fault("INVALID_INPUT", "Неизвестные аргументы запуска.")
         if args.catalog:
             if (not args.manual or args.provider != "xfield" or args.project is not None
@@ -223,13 +187,9 @@ def main():
                 raise Fault("INVALID_INPUT")
             setup(args.project)
         elif args.mode == "live":
-            from .live import open_live
+            from .live import open_manual
 
-            app = open_live(args.project)
-            if args.manual:
-                run_manual(app)
-            else:
-                run_session(app, True)
+            run_manual(open_manual(args.project))
         else:
             with tempfile.TemporaryDirectory(prefix="xfield-r2-") as folder:
                 root = Path(folder)
@@ -238,7 +198,7 @@ def main():
                 if args.manual:
                     run_manual(app)
                 else:
-                    run_session(app, args.gui)
+                    run_session(app)
         return 0
     except Fault as exc:
         print(f"xfield-media-r2: {exc.code}", file=sys.stderr)

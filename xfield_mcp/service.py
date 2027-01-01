@@ -11,11 +11,11 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from .adapter import API_REVISION, CHARACTER_SWAP, Request, video_input_disabled
+from .adapter import API_REVISION, CHARACTER_SWAP, CatalogQuoteChanged, Request, video_input_disabled
 from .common import Fault, bounded_json, canonical, digest, ok, segment
 from .files import checked_result, publish_result, read_reference
 from .journal import TERMINAL, WAITING_STATES
-from .policy import money_units
+from .policy import DEFAULT_CURRENCY, money_units
 
 PLAN_TTL = 300
 PLAN_BYTES = 256 * 1024**2
@@ -31,7 +31,8 @@ MAX_REVIEW_WAIT_MS = 15_000
 TOOLS = {
     "list_models": ("Просмотреть локальный снимок каталога XField.", _arguments(kind=dict(enum=["image", "video"]))),
     "describe_model": ("Показать проверенную схему и сведения о тарифе.", _arguments(model_id=MODEL)),
-    "prepare": ("Подготовить одноразовый план без передачи референсов.", _arguments(optional=("source_thread",),
+    "prepare": ("Подготовить одноразовый план без передачи референсов; валюта по умолчанию USD, потолок необязателен.",
+        _arguments(optional=("source_thread", "ceiling", "currency"),
         operation=dict(enum=["image.generate", "image.edit", "video.generate"]), model_id=MODEL,
         prompt=dict(type="string", minLength=1, maxLength=4000), parameters=dict(type="object", maxProperties=32),
         references=dict(type="array", maxItems=9, items=dict(type="string", minLength=1, maxLength=512)),
@@ -39,7 +40,9 @@ TOOLS = {
         source_thread=_arguments(id=dict(type="string", minLength=38, maxLength=38,
                                          pattern=r"^T-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"),
                                  title=dict(type="string", minLength=1, maxLength=160)))),
-    "submit": ("Отправить ранее подтверждённый план не более одного раза.", _arguments(plan_id=ID)),
+    "submit": ("Отправить подтверждённый план. После PRICE_CHANGED нужно новое ручное согласие и актуальный fingerprint из list_jobs.",
+               _arguments(optional=("fingerprint",), plan_id=ID,
+                          fingerprint=dict(type="string", pattern=r"^[a-f0-9]{64}$", minLength=64, maxLength=64))),
     "status": ("Проверить состояние известного задания.", _arguments(job_id=ID)),
     "list_jobs": ("Локальная очередь. Для плана исходной сессии можно один раз ограниченно ждать ручного решения (wait_ms до 15000). CONFIRMED разрешает явный submit; тайм-аут не разрешает отправку.",
                   dict(type="object", additionalProperties=False, properties={"plan_id": ID, "wait_ms": {
@@ -78,7 +81,7 @@ class Plan:
     prompt: str
     parameters: dict
     references: tuple
-    ceiling: str
+    ceiling: str | None
     currency: str
     expires_at: float
     snapshot: Request
@@ -93,10 +96,12 @@ class Plan:
     account_slots: int
     model_slots: int
     connection_revision: str
+    mapping_hash: str
     price: dict
     request_sha256: str
     fingerprint: str = ""
     source_thread: dict | None = None
+    previous_amount: str | None = None
 
     def stamp(self, context, body_hash=None):
         return digest(canonical([self.plan_id, context, self.model_id, self.operation, self.kind,
@@ -104,7 +109,7 @@ class Plan:
                                  self.references, self.parameters, self.settings, self.ceiling, self.currency,
                                  self.amount, self.expires_at, API_REVISION, self.map_hash, self.schema_hash,
                                  self.op_key, self.generation, self.policy_revision, self.account_slots, self.model_slots,
-                                 self.connection_revision, self.price]))
+                                 self.connection_revision, self.mapping_hash, self.price, self.previous_amount]))
 
 
 class Service:
@@ -112,6 +117,7 @@ class Service:
         self.adapter, self.journal, self.root, self.now = adapter, journal, root, now
         self.profile = profile
         self.plans, self.grants = {}, {}
+        self.dispatching = {}  # Reserve buffer room for a plan that may return to review before any write.
         self.retired = {}  # Bounded local diagnostics, never a snapshot or a grant.
         self.lock = RLock()
         # Only catalog/adapter mutations take this lock. Never wait for it with self.lock held.
@@ -132,6 +138,7 @@ class Service:
             self.stop_review_wait()
             self.plans.clear()
             self.grants.clear()
+            self.dispatching.clear()
             self.retired.clear()
             self.session.close()
             self.journal.close()
@@ -231,7 +238,7 @@ class Service:
         inputs = self.root / "inputs"
         return self.adapter.prepare(model_id, operation, prompt, parameters, references,
                                     lambda name: read_reference(inputs, name), ceiling, currency,
-                                    read_video_reference=lambda name: read_reference(inputs, name, video=True))
+                                    read_video_reference=lambda name: read_reference(inputs, name, video=True), quote_details=True)
 
     def _retired_state(self, plan_id):
         record = self.retired.get(plan_id)
@@ -250,7 +257,7 @@ class Service:
             self.retired.pop(next(iter(self.retired)))
         return policy
 
-    def prepare(self, model_id, operation, prompt, parameters, references, ceiling, currency, source_thread=None):
+    def prepare(self, model_id, operation, prompt, parameters, references, ceiling=None, currency=DEFAULT_CURRENCY, source_thread=None):
         if model_id == CHARACTER_SWAP and self.adapter.connection:
             raise video_input_disabled()
         if source_thread is not None:
@@ -263,10 +270,10 @@ class Service:
                 if self.closed:
                     raise Fault("SESSION_ENDED")
                 policy = self._prune_plans()
-                if len(self.plans) >= 16:
+                if len(self.plans) + len(self.dispatching) >= 16:
                     raise Fault("TOO_MANY_PLANS", "Слишком много неподтверждённых планов.", "Дождитесь истечения срока части планов.")
             connection_rev = self.adapter.refresh_connection(paid=True)
-            snap, settings, hashes, amount, map_hash, schema_hash, kind, tariff_expiry = self._compile(
+            snap, settings, hashes, amount, map_hash, schema_hash, kind, quote = self._compile(
                 model_id, operation, prompt, parameters, references, ceiling, currency)
             mapping = self.adapter.maps[model_id]
             slots = self.adapter.account_slots
@@ -280,16 +287,18 @@ class Service:
                     raise Fault("SESSION_ENDED")
                 if self._prune_plans().revision != policy.revision:
                     raise Fault("POLICY_CHANGED", "Настройки изменились. Подготовьте новый план.")
-                if sum(len(item.snapshot.body) for item in self.plans.values()) + len(snap.body) > PLAN_BYTES:
+                retained = sum(len(item.snapshot.body) for item in self.plans.values()) + sum(self.dispatching.values())
+                if retained + len(snap.body) > PLAN_BYTES:
                     raise Fault("TOO_MANY_PLANS", "Планы занимают весь локальный буфер.")
                 generation = self.journal.generation(op_key)
                 now = self.now()
+                tariff_expiry = quote["expires_at"]
                 if now >= tariff_expiry:
                     raise Fault("PRICE_UNAVAILABLE", "Тариф истёк во время подготовки.")
                 plan = Plan(uuid4().hex, model_id, operation, prompt, deepcopy(parameters), tuple(references), ceiling,
                             currency, min(now + PLAN_TTL, tariff_expiry), snap, settings, amount, map_hash, schema_hash,
                             kind, op_key, generation, policy.revision, slots, mapping.slots, connection_rev,
-                            self._price_details(mapping, settings, tariff_expiry), body_hash, source_thread=source_thread)
+                            mapping.request_hash(), quote, body_hash, source_thread=source_thread)
                 plan = replace(plan, fingerprint=plan.stamp(self.journal.context, body_hash))
                 self.plans[plan.plan_id] = plan
             return ok("PREPARED", plan_id=plan.plan_id, fingerprint=plan.fingerprint, request_sha256=body_hash,
@@ -298,31 +307,42 @@ class Service:
                       price=deepcopy(plan.price), model_id=model_id, operation=operation, reference_count=len(references))
 
     @staticmethod
-    def _price_details(mapping, settings, expiry):
-        return dict(type="estimate", source=mapping.tariff_source, expires_at=expiry,
-                    unit="second" if mapping.per_second else "request", rounding="ceiling_cent",
-                    quantity=settings["duration"] if mapping.per_second else 1,
-                    rate=dict(mapping.rates)[settings["resolution"] if mapping.per_second else ""])
+    def _price_update(plan):
+        return dict(fingerprint=plan.fingerprint, previous_amount=plan.previous_amount, amount=plan.amount,
+                    currency=plan.currency, price=deepcopy(plan.price), expires_at=plan.expires_at, ceiling=plan.ceiling)
 
-    def submit(self, plan_id):
+    def _repriced_result(self, plan):
+        return Fault("PRICE_CHANGED", "Тариф изменился, запрос не отправлен.",
+                     "Подтвердите новую сумму в Manual, затем явно вызовите submit с новым fingerprint.").result(
+                         plan_id=plan.plan_id, **self._price_update(plan))
+
+    def submit(self, plan_id, fingerprint=None):
         with ExitStack() as dispatch:
             with self.catalog_lock:
-                job, plan = self._reserve(plan_id, dispatch)
+                job, plan = self._reserve(plan_id, fingerprint, dispatch)
+            if job is None:
+                return self._repriced_result(plan)
             if plan is None:
                 return self._job(job)
             state, request_id, delay = "UNKNOWN_SUBMISSION", None, 0
-            sent_possible = False
+            sent_possible = quote_changed = False
 
             @contextmanager
             def post_guard():
-                nonlocal sent_possible
+                nonlocal sent_possible, quote_changed
                 if self.adapter.connection and self.adapter.connection.check_ready(paid=True)[1] != plan.connection_revision:
                     raise Fault("POLICY_CHANGED")
                 self.journal.before_post(plan, job["job_id"])
                 # Serialize the last quote check and the first write with catalog observations.
                 with self.adapter.offers.lock:
                     mapping = self.adapter.maps.get(plan.model_id)
-                    if not mapping or self.adapter.offers.fingerprint(plan.model_id, mapping) != plan.map_hash:
+                    if not mapping or mapping.request_hash() != plan.mapping_hash:
+                        raise Fault("NOT_SENT")
+                    try:
+                        quote_changed = self.adapter.offers.fingerprint(plan.model_id, mapping) != plan.map_hash
+                    except Fault:
+                        quote_changed = True
+                    if quote_changed:
                         raise Fault("NOT_SENT")
                     if self.now() >= plan.expires_at:
                         raise Fault("PLAN_EXPIRED")
@@ -341,12 +361,72 @@ class Service:
             except (Fault, OSError, ValueError, sqlite3.Error) as exc:
                 if not sent_possible:
                     state = exc.code if isinstance(exc, Fault) and exc.code in ("PLAN_EXPIRED", "POLICY_CHANGED") else "NOT_SENT"
+                    if quote_changed and (replacement := self._reprice_unsent(plan, job["job_id"])) is not None:
+                        return self._repriced_result(replacement)
             try:
                 return self._job(self.journal.submitted(job["job_id"], state, request_id, delay))
             except (Fault, sqlite3.Error, OSError):
                 return self._job(job, "UNKNOWN_SUBMISSION")
 
-    def _reserve(self, plan_id, dispatch):
+    def _recheck_plan(self, plan):
+        """Fresh catalog and exact input recheck. Only price changes can preserve a plan."""
+        args = (plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, None, plan.currency)
+        quote_raced = False
+        try:
+            revision = self.adapter.refresh_connection(paid=True)
+            try:
+                compiled = self._compile(*args)
+            except CatalogQuoteChanged:
+                # Manual saw another offer during compilation. Recheck once from
+                # the fresh catalog and original inputs, never from Offers alone.
+                quote_raced = True
+                revision = self.adapter.refresh_connection(paid=True)
+                compiled = self._compile(*args)
+            snap, settings, _, amount, quote_hash, schema_hash, kind, quote = compiled
+            mapping = self.adapter.maps[plan.model_id]
+        except (Fault, OSError, ValueError):
+            return False, None
+        if (snap != plan.snapshot or digest(snap.body) != plan.request_sha256 or settings != plan.settings
+                or schema_hash != plan.schema_hash or kind != plan.kind or mapping.request_hash() != plan.mapping_hash
+                or self.adapter.account_slots != plan.account_slots or revision != plan.connection_revision):
+            return False, None
+        if quote_hash == plan.map_hash:
+            # Spelling changes such as 0.100 -> 0.10 don't change a quote, and a
+            # fresh GET never extends the original approval's lifetime.
+            return not quote_raced and amount == plan.amount and quote["expires_at"] >= plan.price["expires_at"], None
+        expiry = min(plan.expires_at, quote["expires_at"])
+        return False, replace(plan, amount=amount, map_hash=quote_hash, price=quote, expires_at=expiry,
+                              previous_amount=plan.amount)
+
+    def _publish_reprice(self, replacement):
+        replacement = replace(replacement, fingerprint=replacement.stamp(self.journal.context))
+        self.grants.pop(replacement.plan_id, None)
+        self.plans[replacement.plan_id] = replacement
+        self.review_changed.notify_all()
+        return replacement
+
+    def _finish_dispatch(self, attempt):
+        with self.lock:
+            self.dispatching.pop(attempt, None)
+
+    def _reprice_unsent(self, plan, job_id):
+        # Called only on a quote veto before the first write; never undo an uncertain POST.
+        with self.catalog_lock:
+            _, replacement = self._recheck_plan(plan)
+            if replacement is None:
+                return None
+            with self.review_changed:
+                if self.closed:
+                    return None
+                try:
+                    replacement = replace(replacement, generation=plan.generation + 1)
+                    self.journal.release_unsent_for_reprice(plan, replacement, job_id)
+                except Fault:
+                    return None
+                self.dispatching.pop(job_id, None)
+                return self._publish_reprice(replacement)
+
+    def _reserve(self, plan_id, fingerprint, dispatch):
         with self.lock:
             if self.closed:
                 raise Fault("SESSION_ENDED")
@@ -355,35 +435,30 @@ class Service:
             state, prior = self.journal.review_state(plan_id, plan, bool(grant))
             if prior is not None:
                 return prior, None
+            if plan is not None and (fingerprint is not None or plan.previous_amount is not None) and fingerprint != plan.fingerprint:
+                if state == "CONSENT_REQUIRED" and fingerprint is None:
+                    raise Fault(state)
+                raise Fault("PLAN_CHANGED", "Используйте актуальный fingerprint из list_jobs.")
             if state not in WAITING_STATES.values():
                 if state == "NOT_PENDING":
                     state = self._retired_state(plan_id) or "UNKNOWN_PLAN"
                 raise Fault(state)
-        try:
-            connection_rev = self.adapter.refresh_connection(paid=True)
-            snap, settings, _, amount, map_hash, schema_hash, kind, expiry = self._compile(
-                plan.model_id, plan.operation, plan.prompt, plan.parameters, plan.references, plan.ceiling, plan.currency)
-            mapping = self.adapter.maps[plan.model_id]
-            actual = replace(plan, snapshot=snap, settings=settings, amount=amount, map_hash=map_hash,
-                             schema_hash=schema_hash, kind=kind, account_slots=self.adapter.account_slots,
-                             model_slots=mapping.slots, connection_revision=connection_rev,
-                             price=self._price_details(mapping, settings, min(expiry, plan.price["expires_at"]))).stamp(self.journal.context)
-        except Fault:
-            actual = None
-        body_hash = digest(plan.snapshot.body)
-        unchanged = (body_hash == plan.request_sha256
-                     and grant == actual == plan.stamp(self.journal.context, body_hash) == plan.fingerprint)
+        unchanged, replacement = self._recheck_plan(plan)
+        intact = grant == plan.stamp(self.journal.context) == plan.fingerprint
         with self.review_changed:
             if self.closed:
                 raise Fault("SESSION_ENDED")
             if self.plans.get(plan_id) is not plan or self.grants.get(plan_id) != grant:
                 raise Fault("PLAN_CHANGED", "Снимок или согласие изменились. Подготовьте новый план.")
-            if not unchanged:
+            if not (unchanged and intact):
                 state, prior = self.journal.review_state(plan_id, plan, True)
                 if prior is not None:
                     return prior, None
                 if state not in WAITING_STATES.values():
                     raise Fault(state)
+                if replacement is not None and intact:
+                    self.journal.clear_consent_for_reprice(plan, replacement, self.waiting_owner)
+                    return None, self._publish_reprice(replacement)
                 self.journal.revoke_waiting(plan_id)
                 self.grants.pop(plan_id, None)
                 self.plans.pop(plan_id, None)
@@ -394,6 +469,9 @@ class Service:
                 raise job  # The shared waiting reason has already committed.
             self.grants.pop(plan_id, None)
             self.plans.pop(plan_id, None)
+            if proceed:
+                self.dispatching[attempt] = len(plan.snapshot.body)
+                dispatch.callback(self._finish_dispatch, attempt)
             return job, plan if proceed else None
 
     def _job(self, job, error=None, *, fetching=False, cancelling=False):
@@ -504,15 +582,28 @@ class Service:
                 raise Fault("SESSION_ENDED")
             jobs, waiting, budget, review = self.journal.jobs_snapshot(
                 plan_id, self.plans.get(plan_id), plan_id in self.grants)
+            local_plan = self.plans.get(plan_id)
             retired = self._retired_state(plan_id)
-        account_slots = self.adapter.connection.contract().slots if self.adapter.connection else self.adapter.account_slots
+        account_slots, profile_error = self.adapter.account_slots, None
+        if self.adapter.connection:
+            try:
+                account_slots = self.adapter.connection.contract().slots
+            except Fault as exc:
+                if exc.code != "UNVERIFIED_PROFILE":
+                    raise
+                # The journal is still usable for local recovery; cached slots cannot authorize anything.
+                account_slots, profile_error = 0, exc.code
         result = ok("JOBS", jobs=[self._job(job) for job in jobs], waiting=self._waiting(waiting), budget=budget,
                     effective_slots=min(budget["slots"], account_slots))
+        if profile_error is not None:
+            result["profile_error"] = profile_error
         if review is not None:
             state, job = review
             if state == "NOT_PENDING" and retired:
                 state = retired
             result["review"] = self._job(job) if job is not None else dict(plan_id=plan_id, state=state)
+            if job is None and local_plan is not None and local_plan.previous_amount is not None:
+                result["review"].update(self._price_update(local_plan))
         return result
 
     def recover_observation(self, job_id, request_id):
@@ -622,6 +713,9 @@ class Service:
             wait = self.journal.policy().wait
             return self.now() - job["fetch_cycle"] < wait
 
+        # The same delivery policy applies to the first result and any signed-URL refresh.
+        connection = self.adapter.connection
+        delivery_profile = connection.contract() if connection else None
         for attempt in range(2):
             try:
                 reply = self.adapter.job(job["model"], job["request_id"], "fetch", before_send=within_cycle,
@@ -651,7 +745,7 @@ class Service:
                 raise Fault("WAIT_TIMEOUT")
             deadline = time.monotonic() + 120
             download = self.adapter.download(item.get("url"), timeout=120, before_send=within_cycle,
-                                             on_retry_after=on_retry_after)
+                                             on_retry_after=on_retry_after, delivery_profile=delivery_profile)
             if download is None:
                 raise Fault("WAIT_TIMEOUT")
             try:

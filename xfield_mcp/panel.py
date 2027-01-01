@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import socket
@@ -9,18 +10,20 @@ import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
 
 import av
+import pywintypes
 
-from .adapter import CHARACTER_SWAP, Adapter
+from .adapter import AUTO_MODELS, CHARACTER_SWAP, Adapter
 from .common import Fault, canonical, digest
-from .journal import WAITING_STATES
-from .policy import Policy, money_units
+from .files import open_job_result
+from .journal import TERMINAL, WAITING_STATES
+from .policy import DEFAULT_CURRENCY, check_ceiling, money_units
 from .previews import (IMAGE_ERRORS, ApprovedPreview, SessionPreviews, comparable, png_uri,
                        reopened_entries, result_entry, snapshot_entries, snapshot_image, snapshot_parts, title)
 from .transport import parse_json
@@ -39,7 +42,7 @@ STATIC = {path: (kind, Path(__file__).with_name(file).read_bytes()) for path, ki
 FAMILY = {"/family/family.js": "text/javascript; charset=utf-8", "/family/family.css": "text/css; charset=utf-8",
           "/family/assets/inter-cyrillic-wght-normal.woff2": "font/woff2",
           "/family/assets/inter-latin-wght-normal.woff2": "font/woff2"}
-POLICY_FIELDS = set(asdict(Policy())) - {"revision"}
+POLICY_FIELDS = {"daily", "slots", "paused", "enabled"}
 REVIEW_ERRORS = {"STALE_PLAN": "План устарел: эта операция уже занята или выполнена.",
                  "POLICY_CHANGED": "Настройки изменились. Подготовьте новый план.",
                  "PLAN_EXPIRED": "Срок плана истёк. Подготовьте новый план."}
@@ -125,6 +128,7 @@ class Panel(ThreadingHTTPServer):
             from .transport import HTTPTransport
 
             maps, allowed, key, hosts = {}, (), None, ()
+            automatic = False
             if self.app is not None:
                 source = self.app.adapter
                 if source.connection:
@@ -132,7 +136,8 @@ class Panel(ThreadingHTTPServer):
                     profile, revision = source.connection.check_ready()
                     stamp = revision, generation
                     maps, allowed = profile.maps, profile.allowed
-                    hosts = profile.hosts
+                    automatic = getattr(profile, "automatic", False)
+                    hosts = profile.hosts or ()
                     key = source.connection.credential()
                 else:
                     maps, allowed = source.maps, source.allowed
@@ -174,8 +179,13 @@ class Panel(ThreadingHTTPServer):
                 transport = self.app.adapter.transport if self.app else SyntheticTransport(None)
             if closed.is_set() or self.closing:
                 return "cancelled", {}, None
-            catalogs = inspect_catalog(Adapter(transport, maps, allowed, (), time.time,
-                                               offers=self.app.adapter.offers if self.app else None))
+            # Inspect compatibility independently of the owner's selection, so a disabled model can be re-enabled.
+            catalogs = inspect_catalog(Adapter(transport, maps, AUTO_MODELS if automatic else allowed, (), time.time,
+                                               automatic=automatic, offers=self.app.adapter.offers if self.app else None))
+            if automatic:
+                for group in catalogs:
+                    for row in group["models"]:
+                        row.update(selectable=row["state"] == "match", enabled=row["id"] in allowed)
             if catalog_fault is not None:
                 raise Fault(catalog_fault)  # Catalog inspection isolates per-kind faults; storage failures stop the whole check.
             if key:
@@ -336,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
         media_ready.set()
         actions = Actions(self.server.app, self.server.previews)
         connection = self.server.catalog_connection
+        owner_live = self.server.mode == "live" and self.server.app is not None
+        frame_limit = SAVE_KEY_FRAME_LIMIT if owner_live or connection is not None else FRAME_LIMIT
         catalog_fields = {"type"} if connection is None else {"type", "revision"}
         worker = None
         catalog = None
@@ -379,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
             self.frame(1, canonical(ready))
             while True:
                 self.wait_for_frame(media_ready)
-                opcode, payload = self.read_frame(limit=SAVE_KEY_FRAME_LIMIT if connection is not None else FRAME_LIMIT)
+                opcode, payload = self.read_frame(limit=frame_limit)
                 if opcode == 8:
                     self.frame(8, struct.pack("!H", 1000))
                     return
@@ -391,10 +403,15 @@ class Handler(BaseHTTPRequestHandler):
                     except (ValueError, RecursionError):
                         msg = None
                     verb = msg.get("type") if isinstance(msg, dict) else None
+                    if not isinstance(verb, str):
+                        verb = None
                     save = verb == "save_key" and set(msg) == {"type", "revision", "key"}
-                    if len(payload) > FRAME_LIMIT and (not save or not isinstance(msg["key"], str) or len(msg["key"]) > 4096
-                                                      or not isinstance(msg["revision"], str) or len(msg["revision"]) > 64):
-                        raise ValueError
+                    if len(payload) > FRAME_LIMIT:
+                        big_save = (save and len(payload) <= SAVE_KEY_FRAME_LIMIT
+                                    and isinstance(msg["key"], str) and len(msg["key"]) <= 4096
+                                    and isinstance(msg["revision"], str) and len(msg["revision"]) <= 64)
+                        if not big_save:
+                            raise ValueError
                     if (self.server.app is not None and verb == "revoke" and set(msg) == {"type", "action", "revoke_id"}
                             and type(msg["revoke_id"]) is int and 0 < msg["revoke_id"] <= 2**31 - 1):
                         # Only the existing revoke verb can bypass a media read, using this connection's token.
@@ -403,6 +420,12 @@ class Handler(BaseHTTPRequestHandler):
                     elif not media_ready.is_set():
                         self.frame(8, struct.pack("!H", 1008))
                         return
+                    elif owner_live and verb in {"set_model", "save_key", "delete_key"}:
+                        try:
+                            reply = actions.owner_request(msg)
+                        finally:
+                            del msg, payload
+                        self.frame(1, canonical(reply))
                     elif (verb == "catalog_status" and set(msg) == {"type"}
                           or verb == "catalog" and set(msg) == catalog_fields
                           and (connection is None or isinstance(msg["revision"], str))):
@@ -443,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
                             reply = dict(type="error", state="INVALID_PANEL_REQUEST")
                             del msg, payload
                         self.frame(1, canonical(reply))
-                    elif verb in ("view", "review", "preview"):
+                    elif verb in ("view", "review", "preview", "inspect_job", "job_action"):
                         start_read(payload)
                     else:
                         self.frame(1, canonical(actions.request(payload)))
@@ -505,11 +528,17 @@ class Handler(BaseHTTPRequestHandler):
         if flags != (128 | opcode) or opcode not in {1, 8, 9, 10} or not size & 128:
             raise ValueError
         size &= 127
-        if size == 127 or opcode >= 8 and (size > 125 or opcode == 8 and size == 1):
+        if opcode >= 8 and (size > 125 or opcode == 8 and size == 1):
             raise ValueError
         if size == 126:
             size, = struct.unpack("!H", self.exact(2, deadline))
             if not 126 <= size <= limit:
+                raise ValueError
+        elif size == 127:
+            if limit <= 65535:
+                raise ValueError
+            size, = struct.unpack("!Q", self.exact(8, deadline))
+            if not 65535 < size <= limit:
                 raise ValueError
         mask, data = self.exact(4, deadline), self.exact(size, deadline)
         return opcode, bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
@@ -541,8 +570,37 @@ class Actions:
         self.app = app
         self.previews = previews if previews is not None else SessionPreviews()
         self.review = self.settings = None
+        self.job_action = None
+        self.model_action = None
         self.revokes = {}
         self.revoke_lock = threading.Lock()
+
+    def owner_request(self, msg):
+        try:
+            verb = msg.get("type")
+            connection, journal = self.app.adapter.connection, self.app.journal
+            if verb == "set_model" and set(msg) == {"type", "action", "model_id", "enabled"}:
+                action, self.model_action = self.model_action, None
+                if not action or msg["action"] != action[0]:
+                    raise Fault("STALE_ACTION")
+                if not isinstance(msg["model_id"], str) or type(msg["enabled"]) is not bool:
+                    raise ValueError
+                connection.set_model(journal, action[1], msg["model_id"], msg["enabled"])
+                return dict(type="receipt", state="MODEL_UPDATED")
+            if (verb == "save_key" and set(msg) == {"type", "revision", "key"}
+                    or verb == "delete_key" and set(msg) == {"type", "revision"}):
+                key = msg.get("key")
+                if key is None and verb == "save_key":
+                    key = ""  # A null save argument is invalid; only delete_key can clear the key.
+                state, status = connection.update_key(journal, msg["revision"], key)
+                return dict(type="connection", state=state, connection=status)
+        except Fault as exc:
+            return dict(type="error", state=exc.code, message=exc.message)
+        except (OSError, pywintypes.error):
+            return dict(type="error", state="PROFILE_STORAGE")
+        except ValueError:
+            pass
+        return dict(type="error", state="INVALID_PANEL_REQUEST")
 
     def request(self, payload):
         try:
@@ -551,6 +609,13 @@ class Actions:
                 raise ValueError
             if verb == "view" and set(msg) == {"type"}:
                 return self.view()
+            if verb == "inspect_job" and set(msg) == {"type", "job_id"} and isinstance(msg["job_id"], str):
+                self.job_action = None
+                if not re.fullmatch(r"[a-f0-9]{32}", msg["job_id"]):
+                    raise ValueError
+                return self.inspect_job(msg["job_id"])
+            if verb == "job_action":
+                return self.run_job_action(msg)
             if verb == "review" and set(msg) == {"type", "plan_id"} and isinstance(msg["plan_id"], str):
                 return self.show_review(msg["plan_id"])
             if verb == "preview" and set(msg) in ({"type", "plan_id"}, {"type", "plan_id", "details"}) and isinstance(msg["plan_id"], str):
@@ -580,18 +645,88 @@ class Actions:
                     self.previews.approved.pop(pid, None)
                     self.previews.thumbnails.pop(pid, None)
                 return dict(type="receipt", state="REVOKED")
-            if verb == "save_policy" and set(msg) == {"type", "action", "values"}:
+            if verb == "save_policy" and set(msg) - {"shared_budget"} == {"type", "action", "values"}:
                 action, self.settings = self.settings, None
                 values = msg["values"]
+                shared = msg.get("shared_budget", False)
+                if type(shared) is not bool:
+                    raise ValueError
                 if not action or msg["action"] != action[0] or not isinstance(values, dict) or not values or not set(values) <= POLICY_FIELDS:
                     raise Fault("STALE_ACTION")
-                self.app.journal.save_policy(replace(action[1], **values))
+                current = action[1]
+                proposed = replace(current, currency=current.currency or DEFAULT_CURRENCY, **values)
+                if current.currency and current.currency != DEFAULT_CURRENCY:
+                    proposed = replace(proposed, enabled=False)
+                elif shared or not current.separate_limits:
+                    daily = proposed.daily
+                    proposed = replace(proposed, shared_budget=True, wait=600, create=daily, edit=daily, video=daily)
+                connection = self.app.adapter.connection
+                with connection.owner_guard() if connection is not None else nullcontext():
+                    self.app.journal.save_policy(proposed)
                 return dict(type="receipt", state="POLICY_SAVED")
         except Fault as exc:
             return dict(type="error", state=exc.code, message=exc.message)
         except (*IMAGE_ERRORS, TypeError, KeyError, RecursionError):
             pass
         return dict(type="error", state="INVALID_PANEL_REQUEST")
+
+    def inspect_job(self, job_id):
+        job = self.app.journal.get(job_id)
+        commands = []
+        if job["state"] == "COMPLETED":
+            if job["result"]:
+                commands.extend(("open", "folder"))
+            commands.append("fetch")
+            if job["charged_units"] is None:
+                commands.append("charge")
+        elif job["state"] == "UNKNOWN_SUBMISSION" and self.app.adapter.connection:
+            commands.append("recover")
+        elif job["request_id"] and job["state"] not in TERMINAL:
+            commands.append("status")
+            if not job["cancel_disposition"] and not job["read_only"]:
+                commands.append("cancel")
+        action = secrets.token_hex(16)
+        self.job_action = action, job, commands
+        return dict(type="job", job_id=job_id, request_id=job["request_id"], model_id=job["model"],
+                    amount=job["amount"], currency=job["currency"], charged_units=job["charged_units"],
+                    state=job["state"], action=action, commands=commands)
+
+    def run_job_action(self, msg):
+        action, self.job_action = self.job_action, None
+        if not action or msg.get("action") != action[0]:
+            raise Fault("STALE_ACTION")
+        _, job, commands = action
+        command = msg.get("command")
+        expected = {"type", "action", "command"}
+        if command in ("charge", "recover"):
+            expected.add("value")
+            if not isinstance(msg.get("value"), str):
+                raise ValueError
+        if command not in commands or set(msg) != expected:
+            raise ValueError
+        job_id = job["job_id"]
+        if self.app.journal.get(job_id) != job:
+            raise Fault("STALE_ACTION")
+        if command == "charge":
+            connection = self.app.adapter.connection
+            with connection.owner_guard() if connection is not None else nullcontext():
+                self.app.journal.record_charge(job_id, money_units(msg["value"]), job["currency"])
+            return dict(type="receipt", state="CHARGE_SAVED")
+        if command == "recover":
+            self.app.recover_observation(job_id, msg["value"])
+            return dict(type="receipt", state="RECOVERED")
+        if command in ("open", "folder"):
+            root = self.app.root / "outputs"
+            try:
+                meta = json.loads(job["result"])
+                with open_job_result(root, job_id, job["kind"], meta):
+                    os.startfile(root if command == "folder" else root / meta["name"])
+            except (OSError, ValueError, Fault):
+                raise Fault("INVALID_RESULT", "Не удалось открыть файл. Проверьте результат этого задания.") from None
+            return dict(type="receipt", state="OPENED")
+        # Only status, cancel and fetch can be offered by inspect_job. Never accept submit here.
+        result = self.app.call(command, {"job_id": job_id})
+        return dict(type="receipt" if result["ok"] else "error", state=result["state"], message=result.get("message"))
 
     def view(self):
         app = self.app
@@ -619,12 +754,24 @@ class Actions:
                 row["action"] = token
                 waiting.append(row)
             self.revokes = tokens
-        policy = app.journal.policy()
+        connection = app.adapter.connection
+        extra = {}
+        if connection is not None:
+            policy, extra["connection"], profile = connection.owner_status(app.journal, include_models=True)
+            if profile is None:
+                self.model_action = None
+                extra["profile_error"] = "UNVERIFIED_PROFILE"
+            elif profile.automatic:
+                if not self.model_action or self.model_action[1] != policy.revision:
+                    self.model_action = secrets.token_hex(16), policy.revision
+                extra.update(model_action=self.model_action[0], enabled_models=sorted(profile.allowed))
+        else:
+            policy = app.journal.policy()
         if not self.settings or self.settings[1].revision != policy.revision:
             self.settings = secrets.token_hex(16), policy
         return dict(type="view", mode=app.mode, catalog_only=False, plans=plans, waiting=waiting, jobs=queue["jobs"],
-                    budget=queue["budget"], effective_slots=queue["effective_slots"], policy=asdict(policy),
-                    policy_action=self.settings[0])
+                    budget=queue["budget"], effective_slots=queue["effective_slots"],
+                    policy=asdict(policy) | dict(separate_limits=policy.separate_limits), policy_action=self.settings[0], **extra)
 
     def prepare_thumbnail(self):
         previews = self.previews
@@ -668,6 +815,8 @@ class Actions:
         for p in plans:
             row = dict(plan_id=p.plan_id, model_id=p.model_id, amount=p.amount, currency=p.currency,
                        expires_at=p.expires_at, title=title(p.prompt), operation=p.operation)
+            if p.previous_amount is not None:
+                row.update(previous_amount=p.previous_amount, quote_id=p.fingerprint)
             if p.source_thread:
                 row["source_thread"] = p.source_thread
             fingerprint, thumbnail = cache.get(p.plan_id, (None, None))
@@ -709,6 +858,7 @@ class Actions:
         if policy.revision != plan.policy_revision:
             raise Fault("POLICY_CHANGED", REVIEW_ERRORS["POLICY_CHANGED"])
         try:
+            check_ceiling(plan.amount, plan.ceiling)
             policy.check(plan.operation, money_units(plan.amount), plan.currency)
             if budget["available"] < money_units(plan.amount):
                 raise Fault("BUDGET_LIMIT")
@@ -720,6 +870,7 @@ class Actions:
                                                            plan.source_thread, dict(body=body, model_id=plan.model_id, count=1))
         return dict(type="review", action=action, plan_id=plan.plan_id, request_sha256=checksum,
                     model_id=plan.model_id, operation=plan.operation, body=body, references=images, count=1, amount=plan.amount,
+                    previous_amount=plan.previous_amount, quote_id=plan.fingerprint if plan.previous_amount is not None else None,
                     currency=plan.currency, ceiling=plan.ceiling, price=plan.price, available=budget["available"],
                     expires_at=plan.expires_at, blocked=blocked, source_thread=plan.source_thread)
 
