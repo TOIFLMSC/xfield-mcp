@@ -788,12 +788,14 @@ class OwnerConnection(unittest.TestCase):
     def test_large_frames_are_rejected_even_on_first_launch(self):
         app = live.open_manual(self.project)
         self.addCleanup(app.close)
-        with panel.Panel(app) as web, channel(web, raw_socket=True) as (send, recv, sock):
-            send("view", extra="x" * 70000)
-            self.assertEqual(sock.recv(4), b"\x88\x02\x03\xea")
-        with panel.Panel(app) as web, channel(web, raw_socket=True) as (_, _, sock):
-            sock.sendall(b"\x81\xff" + struct.pack("!Q", 2**60))
-            self.assertEqual(sock.recv(4), b"\x88\x02\x03\xea")
+        # Only send the bytes needed to reject the length. Unread trailing
+        # bytes can cause a TCP reset on Windows before the close frame arrives.
+        with panel.Panel(app) as web:
+            for header in (b"\x81\xfe" + struct.pack("!H", panel.SAVE_KEY_FRAME_LIMIT + 1), b"\x81\xff"):
+                with self.subTest(header=header), channel(web, raw_socket=True) as (_, _, sock):
+                    sock.sendall(header)
+                    with sock.makefile("rb") as stream:
+                        self.assertEqual(stream.read(4), b"\x88\x02\x03\xea")
 
     def test_disabled_model_remains_selectable_but_unknown_and_preview_models_do_not(self):
         app = live.open_manual(self.project)
